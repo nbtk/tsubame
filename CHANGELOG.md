@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.1
+
+### Fixed
+
+- With super user privileges, `probe()` failed and lost all results when sending was blocked for more than 0.1 seconds, regardless of `timeout`. This was introduced in 0.9.0. Now only the probes that could not be sent are lost.
+- With super user privileges, one `ENOBUFS` error on transmission lost all results.
+- Late responses to a previous `probe()` in the same process could be taken for the responses to the current one, with a wrong delay. In rare cases, they could still raise a `negative rtt` error.
+- Parallel calls of `probe()` to the same target in the same process could mix up their responses unless `ident` was set.
+- `timeout=0` discarded responses that had already been received.
+
+### Changed
+
+- Without privileges on Linux, sending waits for a full send buffer for `timeout` or 0.5 seconds in total, whichever is longer. It was always 0.5 seconds.
+
 ## 0.9.0
 
 ### Incompatible changes

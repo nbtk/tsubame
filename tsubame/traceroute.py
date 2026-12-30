@@ -3,10 +3,12 @@
 __author__ = "NBTK"
 __copyright__ = "Copyright 2022, NBTK"
 __license__ = "BSD-3-Clause"
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 import argparse
 import errno
+import itertools
+import math
 import select
 import struct
 import threading
@@ -156,81 +158,21 @@ def _expand_receive_buffer(sk):
         pass
 
 
-class _RawSocket:
-    """Requires super user privileges or CAP_NET_RAW."""
-
-    def __init__(self, icmp, ident):
-        self.icmp = icmp
-        self.ident = ident
-        self.sk = socket.socket(icmp.family, socket.SOCK_RAW, icmp.proto)
-        _expand_receive_buffer(self.sk)
-
-    def close(self):
-        self.sk.close()
-
-    def set_hop_limit(self, hop_limit):
-        self.sk.setsockopt(*self.icmp.hop_limit_opt, hop_limit)
-
-    def send(self, msg, sockaddr):
-        """Returns the time of transmission."""
-        timestamp = time.monotonic()
-        self.sk.sendto(msg, sockaddr)
-        return timestamp
-
-    def receive(self, timeout):
-        """Returns a list of (addr, reached, unreachable, dst_ip, echo_msg)."""
-        self.sk.settimeout(timeout)
-        try:
-            msg, sockaddr = self.sk.recvfrom(4096)
-        except socket.timeout:
-            return []
-        addr = sockaddr[0]
-        icmp_msg = self.icmp.strip_header(msg)
-        icmp_type_code = icmp_msg[0:2]
-        is_error, unreachable = _parse_error(self.icmp, icmp_type_code)
-        if is_error:
-            return [(addr, False, unreachable) +
-                    self.icmp.parse_original(icmp_msg[8:])]
-        if icmp_type_code == self.icmp.ECHO_REPLY:
-            return [(addr, True, None, _pack_addr(self.icmp.family, addr), icmp_msg)]
-        return []
-
-
-class _LinuxPingSocket:
-    """Requires no privileges if net.ipv4.ping_group_range allows the group.
-
-    The kernel uses the port number of the socket as the identifier, and
-    returns icmp error messages through the error queue.
-    """
-    MSG_ERRQUEUE = 0x2000
-    # struct sock_extended_err: errno, origin, type, code, pad, info, data
-    EXTENDED_ERR = struct.Struct('=IBBBBII')
-    ORIGINS = (2, 3)  # SO_EE_ORIGIN_ICMP, SO_EE_ORIGIN_ICMP6
-    # each received error can make sendto() fail twice, when it is queued and
-    # when the error before it is dequeued, and there are at most 256 probes.
-    # this is enough to tell them from a permanent error.
-    SEND_ATTEMPTS = 1024
-    # how long all the calls of send() can wait for the send buffer in total
+class _Socket:
+    # how many times send() tries before it raises an error
+    SEND_ATTEMPTS = 1
+    # how long all the calls of send() can wait for the send buffer in total,
+    # unless the timeout is longer
     SEND_WAIT = 0.5
 
-    def __init__(self, icmp, ident):
+    def __init__(self, icmp, socket_type, timeout):
         self.icmp = icmp
-        self.send_wait = self.SEND_WAIT
-        self.sk = socket.socket(icmp.family, socket.SOCK_DGRAM, icmp.proto)
-        try:
-            _expand_receive_buffer(self.sk)
-            self.sk.setsockopt(*icmp.recverr_opt, 1)
-            # otherwise sockets can share an identifier, and only one of them
-            # receives the responses
-            self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-            # the kernel chooses an unused one if the port number is 0
-            self.sk.bind(('', int.from_bytes(ident or b'', 'big')))
-            self.ident = self.sk.getsockname()[1].to_bytes(2, 'big')
-            self.poll = select.poll()
-            self.poll.register(self.sk, select.POLLIN)
-        except BaseException:
-            self.sk.close()
-            raise
+        self.send_wait = max(self.SEND_WAIT, timeout)
+        self.sk = socket.socket(icmp.family, socket_type, icmp.proto)
+        _expand_receive_buffer(self.sk)
+        # a timeout of the socket would affect both sending and receiving,
+        # which run in different threads
+        self.sk.setblocking(False)
 
     def close(self):
         self.sk.close()
@@ -244,10 +186,11 @@ class _LinuxPingSocket:
         while True:
             timestamp = time.monotonic()
             try:
-                self.sk.sendto(msg, socket.MSG_DONTWAIT, sockaddr)
+                self.sk.sendto(msg, sockaddr)
                 return timestamp
             except OSError as error:
-                if error.errno in (errno.EAGAIN, errno.ENOBUFS):
+                if (isinstance(error, BlockingIOError) or
+                        error.errno == errno.ENOBUFS):
                     # the send buffer or the queue of the interface is full
                     if self.send_wait <= 0:
                         # gives up this probe as if it was lost on the way,
@@ -256,22 +199,85 @@ class _LinuxPingSocket:
                     time.sleep(0.001)
                     self.send_wait -= time.monotonic() - timestamp
                     continue
-                # nothing was sent. it may be the error of a previous probe.
                 attempts += 1
                 if attempts >= self.SEND_ATTEMPTS:
                     raise
 
     def receive(self, timeout):
-        """Returns a list of (addr, reached, unreachable, dst_ip, echo_msg)."""
-        # rounds up in order not to spin with 0 ms
-        if not self.poll.poll(int(timeout * 1000) + 1):
+        """Returns a list of (addr, reached, unreachable, dst_ip, echo_msg).
+
+        Returns None if there was nothing to read.
+        """
+        if hasattr(select, 'poll'):
+            poll = select.poll()
+            poll.register(self.sk, select.POLLIN)
+            # rounds up in order not to spin with 0 ms
+            readable = poll.poll(math.ceil(timeout * 1000))
+        else:
+            readable = select.select([self.sk], [], [], timeout)[0]
+        return self._read() if readable else None
+
+
+class _RawSocket(_Socket):
+    """Requires super user privileges or CAP_NET_RAW."""
+
+    def __init__(self, icmp, ident, timeout):
+        super().__init__(icmp, socket.SOCK_RAW, timeout)
+        self.ident = ident
+
+    def _read(self):
+        try:
+            msg, sockaddr = self.sk.recvfrom(4096)
+        except OSError:
             return []
+        addr = sockaddr[0]
+        icmp_msg = self.icmp.strip_header(msg)
+        icmp_type_code = icmp_msg[0:2]
+        is_error, unreachable = _parse_error(self.icmp, icmp_type_code)
+        if is_error:
+            return [(addr, False, unreachable) +
+                    self.icmp.parse_original(icmp_msg[8:])]
+        if icmp_type_code == self.icmp.ECHO_REPLY:
+            return [(addr, True, None, _pack_addr(self.icmp.family, addr), icmp_msg)]
+        return []
+
+
+class _LinuxPingSocket(_Socket):
+    """Requires no privileges if net.ipv4.ping_group_range allows the group.
+
+    The kernel uses the port number of the socket as the identifier, and
+    returns icmp error messages through the error queue.
+    """
+    MSG_ERRQUEUE = 0x2000
+    # struct sock_extended_err: errno, origin, type, code, pad, info, data
+    EXTENDED_ERR = struct.Struct('=IBBBBII')
+    ORIGINS = (2, 3)  # SO_EE_ORIGIN_ICMP, SO_EE_ORIGIN_ICMP6
+    # each received error can make sendto() fail twice, when it is queued and
+    # when the error before it is dequeued, and there are at most 256 probes.
+    # this is enough to tell them from a permanent error.
+    SEND_ATTEMPTS = 1024
+
+    def __init__(self, icmp, ident, timeout):
+        super().__init__(icmp, socket.SOCK_DGRAM, timeout)
+        try:
+            self.sk.setsockopt(*icmp.recverr_opt, 1)
+            # otherwise sockets can share an identifier, and only one of them
+            # receives the responses
+            self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            # the kernel chooses an unused one if the port number is 0
+            self.sk.bind(('', int.from_bytes(ident or b'', 'big')))
+            self.ident = self.sk.getsockname()[1].to_bytes(2, 'big')
+        except BaseException:
+            self.sk.close()
+            raise
+
+    def _read(self):
         return self.__receive_error() + self.__receive_reply()
 
     def __receive_error(self):
         try:
             msg, ancdata, _, sockaddr = self.sk.recvmsg(
-                4096, 512, self.MSG_ERRQUEUE | socket.MSG_DONTWAIT)
+                4096, 512, self.MSG_ERRQUEUE)
         except OSError:
             return []
         for level, option, data in ancdata:
@@ -293,7 +299,7 @@ class _LinuxPingSocket:
 
     def __receive_reply(self):
         try:
-            msg, sockaddr = self.sk.recvfrom(4096, socket.MSG_DONTWAIT)
+            msg, sockaddr = self.sk.recvfrom(4096)
         except OSError:
             # no message, or the error of a previous probe
             return []
@@ -303,16 +309,17 @@ class _LinuxPingSocket:
                  _pack_addr(self.icmp.family, sockaddr[0]), msg)]
 
 
-def _open_socket(icmp, ident):
+def _open_socket(icmp, ident, timeout):
     default_ident = (os.getpid() & 0xffff).to_bytes(2, 'big')
     try:
-        return _RawSocket(icmp, default_ident if ident is None else ident)
+        return _RawSocket(icmp, default_ident if ident is None else ident,
+                          timeout)
     except PermissionError as error:
         if not sys.platform.startswith('linux'):
             raise
         raw_error = error
     try:
-        return _LinuxPingSocket(icmp, ident)
+        return _LinuxPingSocket(icmp, ident, timeout)
     except PermissionError:
         # not allowed either
         raise raw_error
@@ -325,22 +332,36 @@ class traceroute:
     # icmp echo requests will be xmited with this message
     __ECHO_MSG = b'underway on nuclear power'
 
+    # the upper byte of the sequence numbers. it tells the responses to each
+    # call of probe() in the same process, which has the same identifier.
+    __serial = itertools.count(os.urandom(1)[0])
+
     def __recv_probe(self, sk, host_ip, total, timeout, xmit_records,
                      recv_records, xmit_done, stop):
         # only the first response to each xmited probe counts and extends the
         # timeout, so that other messages can neither end nor prolong receiving
         last = time.monotonic()
+        wait = max(timeout, 0.001)
+        drain_until = None
         while len(recv_records) < total and not stop.is_set():
             if xmit_done.is_set():
                 # the timeout starts after the last transmission
                 last = max(last, *xmit_records.values())
-                remaining = last + timeout - time.monotonic()
-                if remaining <= 0:
+                now = time.monotonic()
+                wait = last + timeout - now
+                if wait > 0:
+                    drain_until = None
+                elif drain_until is None:
+                    # timed out, but reads what has already been received
+                    drain_until = now + self.__POLL_INTERVAL
+                elif now > drain_until:
+                    # irrelevant messages keep arriving
                     break
-            else:
-                # not 0, with which the socket would be non-blocking
-                remaining = max(timeout, 0.001)
-            responses = sk.receive(min(remaining, self.__POLL_INTERVAL))
+            responses = sk.receive(min(max(wait, 0), self.__POLL_INTERVAL))
+            if responses is None:
+                if wait <= 0:
+                    break
+                continue
             recv_timestamp = time.monotonic()
             for addr, reached, unreachable, org_dst_ip, icmp_msg in responses:
                 if org_dst_ip != host_ip:
@@ -364,10 +385,12 @@ class traceroute:
 
     def __xmit_probe(self, sk, icmp, sockaddr, count, hop_limit,
                      xmit_records):
+        serial = next(self.__serial) & 0xff
         for ttl in range(1, hop_limit + 1):
             sk.set_hop_limit(ttl)
-            for seq in range(1, count + 1):
-                record = ((ttl << 8) + seq).to_bytes(2, 'big')
+            for seq in range(count):
+                # ttl is up to 64 and count is up to 4
+                record = bytes((serial, (ttl - 1) << 2 | seq))
                 msg = sk.ident + record + self.__ECHO_MSG
                 csum = icmp.checksum(icmp.ECHO_REQUEST + msg)
                 msg = icmp.ECHO_REQUEST + csum + msg
@@ -409,7 +432,7 @@ class traceroute:
         recv_records = {}  # the resluts will be stored to this map
         xmit_done = threading.Event()
         stop = threading.Event()
-        sk = _open_socket(icmp, ident)
+        sk = _open_socket(icmp, ident, timeout)
         try:
             recv_thread = threading.Thread(target=self.__recv_probe,
                                            args=(sk,
@@ -438,7 +461,7 @@ class traceroute:
             sk.close()
         results = [[] for i in range(hop_limit)]
         for record, xmit_timestamp in xmit_records.items():
-            ttl = record[0]
+            ttl = (record[1] >> 2) + 1
             try:
                 recv_timestamp, addr, reached, unreachable = recv_records[record]
             except KeyError:
@@ -446,7 +469,9 @@ class traceroute:
                 continue
             delay = recv_timestamp - xmit_timestamp
             if delay < 0:
-                raise ValueError('negative rtt')
+                # not a response to the probe, which was not xmited yet
+                results[ttl - 1].append(None)
+                continue
             results[ttl - 1].append(Response(addr,
                                              delay,
                                              reached,

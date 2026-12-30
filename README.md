@@ -44,11 +44,11 @@ The number of probe packets for each hop. It must be an integer from 1 to 4.
 
 ### timeout
 
-Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period after the last probe packet is sent.
+Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period after the last probe packet is sent. If the send buffer is full, sending waits for this period or 0.5 seconds in total, whichever is longer, and the probe packets that could not be sent are treated as unanswered.
 
 ### ident
 
-Identifier for parallel execution. The size must be 2 bytes. A unique value must be set for each traceroute context. By default, the PID will be set. When running without privileges on Linux, the kernel chooses an unused value by default or if `b'\x00\x00'` is given, and an error is raised if the given value is used by another ICMP datagram socket. Raw sockets that use the same value are not detected.
+Identifier for parallel execution. The size must be 2 bytes. By default, the PID will be set. Calls of `probe()` in the same process can share a value, because they are also distinguished by the sequence numbers, unless `probe()` is called more than 256 times while responses to the first of them can still arrive. A unique value must be set for each process. When running without privileges on Linux, the kernel chooses an unused value by default or if `b'\x00\x00'` is given, and an error is raised if the given value is used by another ICMP datagram socket. Therefore, parallel calls cannot share a given value there, even in the same process. Raw sockets that use the same value are not detected.
 
 ### family
 
