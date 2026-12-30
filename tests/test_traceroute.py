@@ -1,7 +1,9 @@
 import contextlib
+import copy
 import errno
 import io
 import os
+import pickle
 import socket
 import struct
 import sys
@@ -79,6 +81,10 @@ class FakeSocket:
         self.receive((b'\x03\x00' if self.v6 else b'\x0b\x00') + bytes(6) +
                      original, self.router)
 
+    def reject(self, probe, code, addr):
+        self.receive(bytes((1 if self.v6 else 3, code)) + bytes(6) +
+                     self.ip_header(self.target) + probe, addr)
+
 
 class ProbeTest(unittest.TestCase):
     def probe(self, family, on_send, hop_limit=4, count=1, timeout=0.3):
@@ -104,9 +110,44 @@ class ProbeTest(unittest.TestCase):
 
         for family in self.each_family():
             results = self.probe(family, on_send, count=2)
-            self.assertEqual([[(x[0], x[2]) for x in hop] for hop in results],
-                             [[(ROUTERS[family], False)] * 2] * 2 +
-                             [[(TARGETS[family], True)] * 2] * 2)
+            self.assertEqual([[(x[0], x[2], x.unreachable) for x in hop]
+                              for hop in results],
+                             [[(ROUTERS[family], False, None)] * 2] * 2 +
+                             [[(TARGETS[family], True, None)] * 2] * 2)
+
+    def test_destination_unreachable(self):
+        for family in self.each_family():
+            codes = [1, 200] if family == socket.AF_INET else [3, 200]
+            for addr in (ROUTERS[family], TARGETS[family]):
+                def on_send(sk, probe):
+                    sk.reject(probe, codes[probe[7] - 1], addr)
+
+                results = self.probe(family, on_send, count=2)
+                self.assertEqual(
+                    [[(x[0], x[2], x.unreachable) for x in hop]
+                     for hop in results],
+                    [[(addr, addr == TARGETS[family], '!H'),
+                      (addr, addr == TARGETS[family], '!<200>')]] * 4)
+
+    def test_link_local_target_with_scope_id(self):
+        def on_send(sk, probe):
+            sk.target = 'fe80::99'
+            sk.reject(probe, 1, 'fe80::99%eth0')
+
+        with mock.patch.object(module, 'resolve', lambda host, family: (
+                socket.AF_INET6, ('fe80::99', 0, 0, 1))):
+            results = self.probe(socket.AF_INET6, on_send)
+        self.assertEqual([(hop[0][2], hop[0].unreachable) for hop in results],
+                         [(True, '!X')] * 4)
+
+    def test_truncated_icmp_header(self):
+        def on_send(sk, probe):
+            for size in range(4):
+                sk.receive(bytes((1 if sk.v6 else 3, 1, 0))[:size], sk.router)
+            sk.reply(probe)
+
+        for family in self.each_family():
+            self.assert_all_answered(self.probe(family, on_send))
 
     def test_ident(self):
         idents = set()
@@ -320,11 +361,11 @@ class FakePingSocket:
                 self.pending = True
             self.cond.notify()
 
-    def error(self, msg, sockaddr, router, icmp_type=None):
+    def error(self, msg, sockaddr, router, icmp_type=None, code=0):
         if icmp_type is None:
             icmp_type = 3 if self.v6 else 11
         data = struct.pack('=IBBBBII', 113, 3 if self.v6 else 2, icmp_type,
-                           0, 0, 0, 0)
+                           code, 0, 0, 0)
         data += bytes(8 if self.v6 else 4)
         data += socket.inet_pton(self.family, router) + bytes(8)
         option = (41, 25) if self.v6 else (0, 11)
@@ -379,9 +420,10 @@ class UnprivilegedTest(unittest.TestCase):
                                       lambda ttl: router if ttl < 3 else None)
                 results = self.probe(family, fake)
                 self.assertEqual(
-                    [[(x[0], x[2]) for x in hop] for hop in results],
-                    [[(router, False)] * 2] * 2 +
-                    [[(TARGETS[family], True)] * 2] * 2)
+                    [[(x[0], x[2], x.unreachable) for x in hop]
+                     for hop in results],
+                    [[(router, False, None)] * 2] * 2 +
+                    [[(TARGETS[family], True, None)] * 2] * 2)
                 self.assertTrue(fake.closed)
 
     def test_socket_options(self):
@@ -409,12 +451,27 @@ class UnprivilegedTest(unittest.TestCase):
             self.probe(socket.AF_INET, fake, ident=b'\xab\xcd')
         self.assertTrue(fake.closed)
 
+    def test_destination_unreachable(self):
+        for family, icmp_type, code in ((socket.AF_INET, 3, 13),
+                                        (socket.AF_INET6, 1, 1)):
+            with self.subTest(family=family):
+                router = ROUTERS[family]
+                fake = FakePingSocket(family, lambda ttl: router)
+                error = fake.error
+                fake.error = lambda *args: error(*args, icmp_type=icmp_type,
+                                                 code=code)
+                results = self.probe(family, fake)
+                self.assertEqual([[(x[0], x[2], x.unreachable) for x in hop]
+                                  for hop in results],
+                                 [[(router, False, '!X')] * 2] * 4)
+
     def test_other_errors_are_ignored(self):
         for family in TARGETS:
             with self.subTest(family=family):
                 fake = FakePingSocket(family, lambda ttl: ROUTERS[family])
                 error = fake.error
-                fake.error = lambda *args: error(*args, icmp_type=1)
+                # source quench, or parameter problem
+                fake.error = lambda *args: error(*args, icmp_type=4)
                 self.assertEqual(self.probe(family, fake), [[None] * 2] * 4)
 
     def test_errors_of_previous_probes(self):
@@ -505,19 +562,88 @@ class HelperTest(unittest.TestCase):
                 module.resolve('192.0.2.1', socket.AF_INET6)
 
 
+class ResponseTest(unittest.TestCase):
+    def test_notation(self):
+        def notations(icmp, icmp_type, codes):
+            return [module._parse_error(icmp, bytes((icmp_type, code)))
+                    for code in codes]
+
+        self.assertEqual(
+            notations(module._ICMPv4, 3, range(17)),
+            [(True, x) for x in ('!N', '!H', '!P', '!<3>', '!F', '!S', '!N',
+                                 '!H', '!N', '!X', '!X', '!N', '!H', '!X',
+                                 '!V', '!C', '!<16>')])
+        self.assertEqual(
+            notations(module._ICMPv6, 1, range(8)),
+            [(True, x) for x in ('!N', '!X', '!H', '!H', '!<4>', '!<5>',
+                                 '!<6>', '!<7>')])
+        # only code 0 of time exceeded is about the hop limit
+        self.assertEqual(notations(module._ICMPv4, 11, range(2)),
+                         [(True, None), (False, None)])
+        self.assertEqual(notations(module._ICMPv6, 3, range(2)),
+                         [(True, None), (False, None)])
+
+    def test_compatible_with_tuple(self):
+        response = module.Response('192.0.2.1', 0.001, False, '!H')
+        addr, delay, is_target = response
+        self.assertEqual(response, (addr, delay, is_target))
+        self.assertEqual(len(response), 3)
+        for x in (copy.copy(response), copy.deepcopy(response),
+                  *(pickle.loads(pickle.dumps(response, protocol))
+                    for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1))):
+            self.assertEqual((x, x.unreachable), (response, '!H'))
+
+
 class MainTest(unittest.TestCase):
-    def test_stops_at_target_even_if_router_answers_last(self):
+    def main(self, results, *args):
         target = TARGETS[socket.AF_INET]
-        router = ROUTERS[socket.AF_INET]
-        results = [[(target, 0.001, True), (router, 0.001, False)],
-                   [(target, 0.001, True)] * 2]
         out = io.StringIO()
         with mock.patch.object(module.traceroute, 'probe',
-                               return_value=results), \
-                mock.patch.object(sys, 'argv', ['tsubame', target]), \
+                               return_value=results) as self.probe, \
+                mock.patch.object(sys, 'argv', ['tsubame', *args, target]), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(module.main(), 0)
-        self.assertNotIn('\n 2 ', out.getvalue())
+        return out.getvalue().splitlines()[1:]
+
+    def test_stops_at_target_even_if_router_answers_last(self):
+        target = module.Response(TARGETS[socket.AF_INET], 0.001, True)
+        router = module.Response(ROUTERS[socket.AF_INET], 0.001, False)
+        lines = self.main([[target, router], [target, target]])
+        self.assertFalse([x for x in lines if x.startswith(' 2 ')])
+
+    def test_timeout_option(self):
+        for args, timeout in (((), 1.0), (('-w', '2.5'), 2.5)):
+            self.main([[None]], *args)
+            self.assertEqual(self.probe.call_args[0][3], timeout)
+        for value in ('-1', 'nan', 'inf', 'x'):
+            with self.subTest(value=value), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as raised:
+                self.main([[None]], '-w', value)
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_prints_all_rejecting_addresses(self):
+        router = module.Response('192.0.2.1', 0.001, False, '!H')
+        other = module.Response('192.0.2.2', 0.001, False, '!X')
+        target = module.Response(TARGETS[socket.AF_INET], 0.001, True, '!X')
+        for last in (other, target):
+            lines = self.main([[router, None], [router, None], [router, last],
+                               [router, last], [router, last]])
+            self.assertEqual([x[:2] for x in lines if x[:2].strip()],
+                             [' 1', ' 2', ' 3'])
+            self.assertIn(last[0], '\n'.join(lines))
+
+    def test_stops_at_unreachable(self):
+        router = module.Response('192.0.2.1', 0.001, False)
+        rejected = module.Response('192.0.2.2', 0.001, False, '!H')
+        self.assertEqual(self.main([[router], [rejected], [rejected], [None]]),
+                         [' 1  192.0.2.1  1.000 ms',
+                          ' 2  192.0.2.2  1.000 ms !H'])
+        # another path goes further
+        self.assertEqual(self.main([[rejected], [None], [router], [rejected]]),
+                         [' 1  192.0.2.2  1.000 ms !H',
+                          ' 2  *',
+                          ' 3  192.0.2.1  1.000 ms'])
 
 
 if __name__ == '__main__':

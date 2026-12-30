@@ -48,6 +48,12 @@ class _ICMPv4:
     ECHO_REQUEST = b'\x08\x00'
     TIME_EXCEEDED = b'\x0b\x00'
 
+    DEST_UNREACHABLE = 3  # icmp type
+    # the notation of the traceroute command on linux for each code
+    UNREACHABLE_CODES = {0: '!N', 1: '!H', 2: '!P', 4: '!F', 5: '!S',
+                         6: '!N', 7: '!H', 8: '!N', 9: '!X', 10: '!X',
+                         11: '!N', 12: '!H', 13: '!X', 14: '!V', 15: '!C'}
+
     @staticmethod
     def strip_header(msg):
         # raw ipv4 sockets return messages including the ip header
@@ -86,6 +92,10 @@ class _ICMPv6:
     ECHO_REQUEST = b'\x80\x00'
     TIME_EXCEEDED = b'\x03\x00'
 
+    DEST_UNREACHABLE = 1  # icmpv6 type
+    # the notation of the traceroute command on linux for each code
+    UNREACHABLE_CODES = {0: '!N', 1: '!X', 2: '!H', 3: '!H'}
+
     @staticmethod
     def strip_header(msg):
         # raw ipv6 sockets never return the ip header
@@ -105,6 +115,34 @@ class _ICMPv6:
 def _pack_addr(family, addr):
     # removes the scope id of a link-local address, e.g. fe80::1%eth0
     return socket.inet_pton(family, addr.split('%')[0])
+
+
+def _parse_error(icmp, icmp_type_code):
+    """Returns (is_error, unreachable) of the icmp type with code."""
+    if icmp_type_code == icmp.TIME_EXCEEDED:
+        return True, None
+    if len(icmp_type_code) == 2 and icmp_type_code[0] == icmp.DEST_UNREACHABLE:
+        code = icmp_type_code[1]
+        return True, icmp.UNREACHABLE_CODES.get(code, '!<%d>' % code)
+    return False, None
+
+
+class Response(tuple):
+    """(from_addr, delay_sec, is_target) with the "unreachable" attribute.
+
+    The attribute is None, or a str such as "!H" if the response is a
+    destination unreachable message. It is not compared, because the class
+    is compatible with a tuple of the three items.
+    """
+
+    def __new__(cls, addr, delay, is_target, unreachable=None):
+        self = super().__new__(cls, (addr, delay, is_target))
+        self.unreachable = unreachable
+        return self
+
+    def __getnewargs__(self):
+        # for copy and pickle
+        return (*self, self.unreachable)
 
 
 def _expand_receive_buffer(sk):
@@ -141,7 +179,7 @@ class _RawSocket:
         return timestamp
 
     def receive(self, timeout):
-        """Returns a list of (addr, reached, dst_ip, echo_msg)."""
+        """Returns a list of (addr, reached, unreachable, dst_ip, echo_msg)."""
         self.sk.settimeout(timeout)
         try:
             msg, sockaddr = self.sk.recvfrom(4096)
@@ -150,10 +188,12 @@ class _RawSocket:
         addr = sockaddr[0]
         icmp_msg = self.icmp.strip_header(msg)
         icmp_type_code = icmp_msg[0:2]
-        if icmp_type_code == self.icmp.TIME_EXCEEDED:
-            return [(addr, False) + self.icmp.parse_original(icmp_msg[8:])]
+        is_error, unreachable = _parse_error(self.icmp, icmp_type_code)
+        if is_error:
+            return [(addr, False, unreachable) +
+                    self.icmp.parse_original(icmp_msg[8:])]
         if icmp_type_code == self.icmp.ECHO_REPLY:
-            return [(addr, True, _pack_addr(self.icmp.family, addr), icmp_msg)]
+            return [(addr, True, None, _pack_addr(self.icmp.family, addr), icmp_msg)]
         return []
 
 
@@ -161,7 +201,7 @@ class _LinuxPingSocket:
     """Requires no privileges if net.ipv4.ping_group_range allows the group.
 
     The kernel uses the port number of the socket as the identifier, and
-    returns time exceeded messages through the error queue.
+    returns icmp error messages through the error queue.
     """
     MSG_ERRQUEUE = 0x2000
     # struct sock_extended_err: errno, origin, type, code, pad, info, data
@@ -223,7 +263,7 @@ class _LinuxPingSocket:
                     raise
 
     def receive(self, timeout):
-        """Returns a list of (addr, reached, dst_ip, echo_msg)."""
+        """Returns a list of (addr, reached, unreachable, dst_ip, echo_msg)."""
         # rounds up in order not to spin with 0 ms
         if not self.poll.poll(int(timeout * 1000) + 1):
             return []
@@ -242,12 +282,14 @@ class _LinuxPingSocket:
             if len(offender) != len(_pack_addr(self.icmp.family, sockaddr[0])):
                 continue
             _, origin, icmp_type, code, _, _, _ = self.EXTENDED_ERR.unpack_from(data)
-            if (origin in self.ORIGINS and
-                    bytes((icmp_type, code)) == self.icmp.TIME_EXCEEDED):
+            is_error, unreachable = _parse_error(self.icmp,
+                                                 bytes((icmp_type, code)))
+            if origin in self.ORIGINS and is_error:
                 # the message is the original echo request, and the address
                 # is its destination
                 return [(socket.inet_ntop(self.icmp.family, offender), False,
-                         _pack_addr(self.icmp.family, sockaddr[0]), msg)]
+                         unreachable, _pack_addr(self.icmp.family, sockaddr[0]),
+                         msg)]
         return []
 
     def __receive_reply(self):
@@ -258,7 +300,7 @@ class _LinuxPingSocket:
             return []
         if msg[0:2] != self.icmp.ECHO_REPLY:
             return []
-        return [(sockaddr[0], True,
+        return [(sockaddr[0], True, None,
                  _pack_addr(self.icmp.family, sockaddr[0]), msg)]
 
 
@@ -301,7 +343,7 @@ class traceroute:
                 remaining = max(timeout, 0.001)
             responses = sk.receive(min(remaining, self.__POLL_INTERVAL))
             recv_timestamp = time.monotonic()
-            for addr, reached, org_dst_ip, icmp_msg in responses:
+            for addr, reached, unreachable, org_dst_ip, icmp_msg in responses:
                 if org_dst_ip != host_ip:
                     # the received message is not destined to me
                     continue
@@ -312,9 +354,13 @@ class traceroute:
                 if record not in xmit_records or record in recv_records:
                     # not xmited yet, or a duplicate
                     continue
+                if unreachable and _pack_addr(sk.icmp.family, addr) == host_ip:
+                    # the target itself rejected the probe
+                    reached = True
                 recv_records[record] = (recv_timestamp,
                                         addr,
-                                        reached)
+                                        reached,
+                                        unreachable)
                 last = recv_timestamp
 
     def __xmit_probe(self, sk, icmp, sockaddr, count, hop_limit,
@@ -395,17 +441,44 @@ class traceroute:
         for record, xmit_timestamp in xmit_records.items():
             ttl = record[0]
             try:
-                recv_timestamp, addr, reached = recv_records[record]
+                recv_timestamp, addr, reached, unreachable = recv_records[record]
             except KeyError:
                 results[ttl - 1].append(None)
                 continue
             delay = recv_timestamp - xmit_timestamp
             if delay < 0:
                 raise ValueError('negative rtt')
-            results[ttl - 1].append((addr,
-                                     delay,
-                                     reached))
+            results[ttl - 1].append(Response(addr,
+                                             delay,
+                                             reached,
+                                             unreachable))
         return results
+
+
+def _last_hop_to_print(results):
+    """Returns the index of the last hop where something new was received.
+
+    The same router rejects all the probes with higher hop limits, too, so
+    only its first destination unreachable message is new.
+    """
+    last = -1
+    rejecting_addrs = set()
+    for index, seq_results in enumerate(results):
+        for result in seq_results:
+            if result is None:
+                continue
+            if result.unreachable is None or result[0] not in rejecting_addrs:
+                last = index
+            if result.unreachable is not None:
+                rejecting_addrs.add(result[0])
+    return last
+
+
+def _timeout_arg(value):
+    timeout = float(value)
+    if not 0 <= timeout < float('inf'):
+        raise ValueError
+    return timeout
 
 
 def main():
@@ -416,6 +489,10 @@ def main():
                        const=socket.AF_INET, help='use IPv4')
     group.add_argument('-6', dest='family', action='store_const',
                        const=socket.AF_INET6, help='use IPv6')
+    parser.add_argument('-w', dest='timeout', type=_timeout_arg, default=1.0,
+                        metavar='SECONDS',
+                        help='time to wait for the next response '
+                             '(default: %(default)s)')
     parser.add_argument('host', help='target host name or IP address')
     parser.set_defaults(family=socket.AF_UNSPEC)
     args = parser.parse_args()
@@ -434,11 +511,14 @@ def main():
     print('traceroute to %s (%s), %s hops max' %
           (args.host, host, hop_limit))
     try:
-        results = traceroute().probe(host, hop_limit, count)
+        results = traceroute().probe(host, hop_limit, count, args.timeout)
     except Exception as e:
         print('an error occurred while sending probe packets: %s' % e, file=sys.stderr)
         return 1
+    # hops after a destination unreachable are printed up to here
+    last_ttl = _last_hop_to_print(results)
     reached = False
+    unreachable = False
     no_reply = '*'
     for ttl, seq_results in enumerate(results):
         print('%2d ' % (ttl + 1), end='')
@@ -457,9 +537,12 @@ def main():
             if addr != no_reply:
                 print('  %0.3f ms' % (delay * 1e3),
                       end='')
+                if result.unreachable is not None:
+                    print(' %s' % result.unreachable, end='')
+                    unreachable = True
             prev_addr = addr
         print('')
-        if reached is True:
+        if reached is True or (unreachable and ttl >= last_ttl):
             break
 
     return 0
