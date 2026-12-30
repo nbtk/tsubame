@@ -52,7 +52,7 @@ Identifier for parallel execution. The size must be 2 bytes. A unique value must
 
 ### family
 
-Address family. `socket.AF_INET` for IPv4 or `socket.AF_INET6` for IPv6. By default (`socket.AF_UNSPEC`), it is chosen from the addresses of the host, and IPv4 is preferred if the host has both.
+Address family. `socket.AF_INET` for IPv4 or `socket.AF_INET6` for IPv6. By default (`socket.AF_UNSPEC`), the first address of the host in the order of the operating system is used. If the host has both, IPv6 usually comes first where it is available. Specify the family if your program depends on it.
 
 ## Result Structure
 
@@ -131,7 +131,7 @@ Use the `-w` option to change the time to wait for the next response, which is 1
 $ sudo tsubame -w 5 example.com
 ```
 
-Use the `-4` or `-6` option to specify the IP version.
+Use the `-4` or `-6` option to specify the IP version. By default, it follows the address order of the operating system.
 ```
 $ sudo tsubame -6 example.com
 ```
