@@ -52,6 +52,8 @@ class FakeSocket:
 
     def recvfrom(self, size):
         with self.cond:
+            if self.timeout == 0 and not self.queue:
+                raise BlockingIOError(errno.EAGAIN, 'non-blocking')
             if not self.cond.wait_for(lambda: self.queue, self.timeout):
                 raise socket.timeout('timed out')
             return self.queue.pop(0)
@@ -211,12 +213,29 @@ class ProbeTest(unittest.TestCase):
                 results = self.probe(family, on_send, timeout=timeout)
                 self.assert_all_answered(results)
 
+    def test_timeout_starts_after_last_transmission(self):
+        def on_send(sk, probe):
+            if sk.hop_limit < 4:
+                time.sleep(0.15)
+            else:
+                threading.Timer(0.1, sk.reply, (probe,)).start()
+
+        for family in self.each_family():
+            results = self.probe(family, on_send, timeout=0.3)
+            self.assertIsNotNone(results[3][0])
+
     def test_zero_timeout(self):
+        def on_send(sk, probe):
+            time.sleep(0.02)
+            if sk.hop_limit < 4:
+                sk.reply(probe)
+
         for family in self.each_family():
             start = time.monotonic()
-            results = self.probe(family, lambda sk, probe: None, timeout=0)
+            results = self.probe(family, on_send, timeout=0)
             self.assertLess(time.monotonic() - start, 0.5)
-            self.assertEqual(results, [[None]] * 4)
+            self.assert_all_answered(results[:3])
+            self.assertEqual(results[3], [None])
 
     def test_invalid_timeout(self):
         for timeout, error in ((None, TypeError), ('1', TypeError),
