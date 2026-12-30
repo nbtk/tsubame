@@ -326,14 +326,20 @@ class traceroute:
     __ECHO_MSG = b'underway on nuclear power'
 
     def __recv_probe(self, sk, host_ip, total, timeout, xmit_records,
-                     recv_records, stop):
+                     recv_records, xmit_done, stop):
         # only the first response to each xmited probe counts and extends the
         # timeout, so that other messages can neither end nor prolong receiving
         last = time.monotonic()
         while len(recv_records) < total and not stop.is_set():
-            remaining = last + timeout - time.monotonic()
-            if remaining <= 0:
-                break
+            if xmit_done.is_set():
+                # the timeout starts after the last transmission
+                last = max(last, *xmit_records.values())
+                remaining = last + timeout - time.monotonic()
+                if remaining <= 0:
+                    break
+            else:
+                # not 0, with which the socket would be non-blocking
+                remaining = max(timeout, 0.001)
             responses = sk.receive(min(remaining, self.__POLL_INTERVAL))
             recv_timestamp = time.monotonic()
             for addr, reached, unreachable, org_dst_ip, icmp_msg in responses:
@@ -401,6 +407,7 @@ class traceroute:
                 raise ValueError('the size of "ident" argument must be 2 bytes')
         xmit_records = {}  # the xmit timestamps in order of transmission
         recv_records = {}  # the resluts will be stored to this map
+        xmit_done = threading.Event()
         stop = threading.Event()
         sk = _open_socket(icmp, ident)
         try:
@@ -411,6 +418,7 @@ class traceroute:
                                                  timeout,
                                                  xmit_records,
                                                  recv_records,
+                                                 xmit_done,
                                                  stop))
             recv_thread.start()
             try:
@@ -420,6 +428,7 @@ class traceroute:
                                   count,
                                   hop_limit,
                                   xmit_records)
+                xmit_done.set()
                 recv_thread.join()
             finally:
                 # the thread is still running if an error occurred

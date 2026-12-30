@@ -221,6 +221,23 @@ class ProbeTest(unittest.TestCase):
             results = self.probe(family, on_send, timeout=1)
             self.assertIsNotNone(results[3][0])
 
+    def test_transmission_longer_than_timeout(self):
+        def on_send(sk, probe):
+            time.sleep(0.05)
+            sk.reply(probe)
+
+        for family in self.each_family():
+            for timeout in (0.02, 0.1):
+                results = self.probe(family, on_send, timeout=timeout)
+                self.assert_all_answered(results)
+
+    def test_zero_timeout(self):
+        for family in self.each_family():
+            start = time.monotonic()
+            results = self.probe(family, lambda sk, probe: None, timeout=0)
+            self.assertLess(time.monotonic() - start, 0.5)
+            self.assertEqual(results, [[None]] * 4)
+
     def test_invalid_timeout(self):
         for timeout, error in ((None, TypeError), ('1', TypeError),
                                (-1, ValueError), (float('nan'), ValueError),
