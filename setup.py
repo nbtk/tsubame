@@ -25,7 +25,7 @@ setuptools.setup(
     ],
     packages=setuptools.find_packages(),
     install_requires=[],
-    python_requires='>=3.7',
+    python_requires='>=3.11',
     entry_points={
         'console_scripts': [
             'tsubame=tsubame.traceroute:main',

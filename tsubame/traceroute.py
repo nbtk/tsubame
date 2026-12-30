@@ -6,6 +6,9 @@ __license__ = "BSD-3-Clause"
 __version__ = "0.8.2"
 
 import argparse
+import errno
+import select
+import struct
 import threading
 import socket
 import os
@@ -36,6 +39,9 @@ class _ICMPv4:
     family = socket.AF_INET
     proto = socket.IPPROTO_ICMP
     hop_limit_opt = (socket.IPPROTO_IP, socket.IP_TTL)
+    recverr_opt = (socket.IPPROTO_IP, 11)  # IP_RECVERR on linux
+    # where the address is in struct sockaddr_in
+    sockaddr_addr = slice(4, 8)
 
     # icmp types with code
     ECHO_REPLY = b'\x00\x00'
@@ -71,6 +77,9 @@ class _ICMPv6:
     family = socket.AF_INET6
     proto = socket.IPPROTO_ICMPV6
     hop_limit_opt = (socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS)
+    recverr_opt = (socket.IPPROTO_IPV6, 25)  # IPV6_RECVERR on linux
+    # where the address is in struct sockaddr_in6
+    sockaddr_addr = slice(8, 24)
 
     # icmpv6 types with code
     ECHO_REPLY = b'\x81\x00'
@@ -93,6 +102,181 @@ class _ICMPv6:
         return b'\x00\x00'
 
 
+def _pack_addr(family, addr):
+    # removes the scope id of a link-local address, e.g. fe80::1%eth0
+    return socket.inet_pton(family, addr.split('%')[0])
+
+
+def _expand_receive_buffer(sk):
+    # the default size of linux is too small for the responses to 256 probes
+    # that are received at once
+    size = 1 << 18
+    try:
+        if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+    except OSError:
+        # works with the default size, too
+        pass
+
+
+class _RawSocket:
+    """Requires super user privileges or CAP_NET_RAW."""
+
+    def __init__(self, icmp, ident):
+        self.icmp = icmp
+        self.ident = ident
+        self.sk = socket.socket(icmp.family, socket.SOCK_RAW, icmp.proto)
+        _expand_receive_buffer(self.sk)
+
+    def close(self):
+        self.sk.close()
+
+    def set_hop_limit(self, hop_limit):
+        self.sk.setsockopt(*self.icmp.hop_limit_opt, hop_limit)
+
+    def send(self, msg, sockaddr):
+        """Returns the time of transmission."""
+        timestamp = time.monotonic()
+        self.sk.sendto(msg, sockaddr)
+        return timestamp
+
+    def receive(self, timeout):
+        """Returns a list of (addr, reached, dst_ip, echo_msg)."""
+        self.sk.settimeout(timeout)
+        try:
+            msg, sockaddr = self.sk.recvfrom(4096)
+        except socket.timeout:
+            return []
+        addr = sockaddr[0]
+        icmp_msg = self.icmp.strip_header(msg)
+        icmp_type_code = icmp_msg[0:2]
+        if icmp_type_code == self.icmp.TIME_EXCEEDED:
+            return [(addr, False) + self.icmp.parse_original(icmp_msg[8:])]
+        if icmp_type_code == self.icmp.ECHO_REPLY:
+            return [(addr, True, _pack_addr(self.icmp.family, addr), icmp_msg)]
+        return []
+
+
+class _LinuxPingSocket:
+    """Requires no privileges if net.ipv4.ping_group_range allows the group.
+
+    The kernel uses the port number of the socket as the identifier, and
+    returns time exceeded messages through the error queue.
+    """
+    MSG_ERRQUEUE = 0x2000
+    # struct sock_extended_err: errno, origin, type, code, pad, info, data
+    EXTENDED_ERR = struct.Struct('=IBBBBII')
+    ORIGINS = (2, 3)  # SO_EE_ORIGIN_ICMP, SO_EE_ORIGIN_ICMP6
+    # each received error can make sendto() fail twice, when it is queued and
+    # when the error before it is dequeued, and there are at most 256 probes.
+    # this is enough to tell them from a permanent error.
+    SEND_ATTEMPTS = 1024
+    # how long all the calls of send() can wait for the send buffer in total
+    SEND_WAIT = 0.5
+
+    def __init__(self, icmp, ident):
+        self.icmp = icmp
+        self.send_wait = self.SEND_WAIT
+        self.sk = socket.socket(icmp.family, socket.SOCK_DGRAM, icmp.proto)
+        try:
+            _expand_receive_buffer(self.sk)
+            self.sk.setsockopt(*icmp.recverr_opt, 1)
+            # otherwise sockets can share an identifier, and only one of them
+            # receives the responses
+            self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            # the kernel chooses an unused one if the port number is 0
+            self.sk.bind(('', int.from_bytes(ident or b'', 'big')))
+            self.ident = self.sk.getsockname()[1].to_bytes(2, 'big')
+            self.poll = select.poll()
+            self.poll.register(self.sk, select.POLLIN)
+        except BaseException:
+            self.sk.close()
+            raise
+
+    def close(self):
+        self.sk.close()
+
+    def set_hop_limit(self, hop_limit):
+        self.sk.setsockopt(*self.icmp.hop_limit_opt, hop_limit)
+
+    def send(self, msg, sockaddr):
+        """Returns the time of transmission."""
+        attempts = 0
+        while True:
+            timestamp = time.monotonic()
+            try:
+                self.sk.sendto(msg, socket.MSG_DONTWAIT, sockaddr)
+                return timestamp
+            except OSError as error:
+                if error.errno in (errno.EAGAIN, errno.ENOBUFS):
+                    # the send buffer or the queue of the interface is full
+                    if self.send_wait <= 0:
+                        # gives up this probe as if it was lost on the way,
+                        # in order not to lose the other results
+                        return timestamp
+                    time.sleep(0.001)
+                    self.send_wait -= time.monotonic() - timestamp
+                    continue
+                # nothing was sent. it may be the error of a previous probe.
+                attempts += 1
+                if attempts >= self.SEND_ATTEMPTS:
+                    raise
+
+    def receive(self, timeout):
+        """Returns a list of (addr, reached, dst_ip, echo_msg)."""
+        # rounds up in order not to spin with 0 ms
+        if not self.poll.poll(int(timeout * 1000) + 1):
+            return []
+        return self.__receive_error() + self.__receive_reply()
+
+    def __receive_error(self):
+        try:
+            msg, ancdata, _, sockaddr = self.sk.recvmsg(
+                4096, 512, self.MSG_ERRQUEUE | socket.MSG_DONTWAIT)
+        except OSError:
+            return []
+        for level, option, data in ancdata:
+            if (level, option) != self.icmp.recverr_opt:
+                continue
+            offender = data[self.EXTENDED_ERR.size:][self.icmp.sockaddr_addr]
+            if len(offender) != len(_pack_addr(self.icmp.family, sockaddr[0])):
+                continue
+            _, origin, icmp_type, code, _, _, _ = self.EXTENDED_ERR.unpack_from(data)
+            if (origin in self.ORIGINS and
+                    bytes((icmp_type, code)) == self.icmp.TIME_EXCEEDED):
+                # the message is the original echo request, and the address
+                # is its destination
+                return [(socket.inet_ntop(self.icmp.family, offender), False,
+                         _pack_addr(self.icmp.family, sockaddr[0]), msg)]
+        return []
+
+    def __receive_reply(self):
+        try:
+            msg, sockaddr = self.sk.recvfrom(4096, socket.MSG_DONTWAIT)
+        except OSError:
+            # no message, or the error of a previous probe
+            return []
+        if msg[0:2] != self.icmp.ECHO_REPLY:
+            return []
+        return [(sockaddr[0], True,
+                 _pack_addr(self.icmp.family, sockaddr[0]), msg)]
+
+
+def _open_socket(icmp, ident):
+    default_ident = (os.getpid() & 0xffff).to_bytes(2, 'big')
+    try:
+        return _RawSocket(icmp, default_ident if ident is None else ident)
+    except PermissionError as error:
+        if not sys.platform.startswith('linux'):
+            raise
+        raw_error = error
+    try:
+        return _LinuxPingSocket(icmp, ident)
+    except PermissionError:
+        # not allowed either
+        raise raw_error
+
+
 class traceroute:
     # the receiver checks if it should stop at this interval in seconds
     __POLL_INTERVAL = 0.1
@@ -100,70 +284,58 @@ class traceroute:
     # icmp echo requests will be xmited with this message
     __ECHO_MSG = b'underway on nuclear power'
 
-    @staticmethod
-    def __pack_addr(family, addr):
-        # removes the scope id of a link-local address, e.g. fe80::1%eth0
-        return socket.inet_pton(family, addr.split('%')[0])
-
-    def __recv_probe(self, sk, icmp, host_ip, total, timeout, ident,
-                     xmit_records, recv_records, stop):
+    def __recv_probe(self, sk, host_ip, total, timeout, xmit_records,
+                     recv_records, xmit_done, stop):
         # only the first response to each xmited probe counts and extends the
         # timeout, so that other messages can neither end nor prolong receiving
         last = time.monotonic()
         while len(recv_records) < total and not stop.is_set():
-            remaining = last + timeout - time.monotonic()
-            if remaining <= 0:
-                break
-            sk.settimeout(min(remaining, self.__POLL_INTERVAL))
-            try:
-                msg, sockaddr = sk.recvfrom(4096)
-            except socket.timeout:
-                continue
-            recv_timestamp = time.monotonic()
-            addr = sockaddr[0]
-            reached = False
-            icmp_msg = icmp.strip_header(msg)
-            icmp_type_code = icmp_msg[0:2]
-            if icmp_type_code == icmp.TIME_EXCEEDED:
-                org_dst_ip, icmp_msg = icmp.parse_original(icmp_msg[8:])
-            elif icmp_type_code == icmp.ECHO_REPLY:
-                org_dst_ip = self.__pack_addr(icmp.family, addr)
-                reached = True
+            if xmit_done.is_set():
+                # the timeout starts after the last transmission
+                last = max(last, *xmit_records.values())
+                remaining = last + timeout - time.monotonic()
+                if remaining <= 0:
+                    break
             else:
-                continue
-            if org_dst_ip != host_ip:
-                # the received message is not destined to me
-                continue
-            if icmp_msg[4:6] != ident:
-                # the xmited message was sent by someone else
-                continue
-            record = icmp_msg[6:8]
-            if record not in xmit_records or record in recv_records:
-                # not xmited yet, or a duplicate
-                continue
-            recv_records[record] = (recv_timestamp,
-                                    addr,
-                                    reached)
-            last = time.monotonic()
+                # not 0, with which the socket would be non-blocking
+                remaining = max(timeout, 0.001)
+            responses = sk.receive(min(remaining, self.__POLL_INTERVAL))
+            recv_timestamp = time.monotonic()
+            for addr, reached, org_dst_ip, icmp_msg in responses:
+                if org_dst_ip != host_ip:
+                    # the received message is not destined to me
+                    continue
+                if icmp_msg[4:6] != sk.ident:
+                    # the xmited message was sent by someone else
+                    continue
+                record = icmp_msg[6:8]
+                if record not in xmit_records or record in recv_records:
+                    # not xmited yet, or a duplicate
+                    continue
+                recv_records[record] = (recv_timestamp,
+                                        addr,
+                                        reached)
+                last = recv_timestamp
 
-    def __xmit_probe(self, sk, icmp, sockaddr, count, hop_limit, ident,
+    def __xmit_probe(self, sk, icmp, sockaddr, count, hop_limit,
                      xmit_records):
         for ttl in range(1, hop_limit + 1):
-            sk.setsockopt(*icmp.hop_limit_opt, ttl)
+            sk.set_hop_limit(ttl)
             for seq in range(1, count + 1):
                 record = ((ttl << 8) + seq).to_bytes(2, 'big')
-                msg = ident + record + self.__ECHO_MSG
+                msg = sk.ident + record + self.__ECHO_MSG
                 csum = icmp.checksum(icmp.ECHO_REQUEST + msg)
                 msg = icmp.ECHO_REQUEST + csum + msg
+                # the receiver ignores the responses to unknown records
                 xmit_records[record] = time.monotonic()
                 # the port number must be 0 for raw ipv6 sockets on linux
-                sk.sendto(msg, sockaddr)
+                xmit_records[record] = sk.send(msg, sockaddr)
 
     def probe(self, host, hop_limit=8, count=1, timeout=1.0, ident=None,
               family=socket.AF_UNSPEC):
         family, sockaddr = resolve(host, family)
         icmp = _ICMPv6 if family == socket.AF_INET6 else _ICMPv4
-        host_ip = self.__pack_addr(family, sockaddr[0])
+        host_ip = _pack_addr(family, sockaddr[0])
         if not isinstance(hop_limit, int):
             raise TypeError('the "hop_limit" argument must be int type but ' +
                             type(hop_limit).__name__ + ' type was given')
@@ -182,27 +354,26 @@ class traceroute:
         if not 0 <= timeout < float('inf'):
             raise ValueError('the "timeout" argument must be a finite number of 0 or more but ' +
                              str(timeout) + ' was given')
-        if ident is None:
-            ident = (os.getpid() & 0xffff).to_bytes(2, 'big')
-        if not (isinstance(ident, bytes) or isinstance(ident, bytearray)):
-            raise TypeError('the "ident" argument must be bytes type or bytearray type but ' +
-                            type(ident).__name__ + ' type was given')
-        if len(ident) != 2:
-            raise ValueError('the size of "ident" argument must be 2 bytes')
+        if ident is not None:
+            if not (isinstance(ident, bytes) or isinstance(ident, bytearray)):
+                raise TypeError('the "ident" argument must be bytes type or bytearray type but ' +
+                                type(ident).__name__ + ' type was given')
+            if len(ident) != 2:
+                raise ValueError('the size of "ident" argument must be 2 bytes')
         xmit_records = {}  # the xmit timestamps in order of transmission
         recv_records = {}  # the resluts will be stored to this map
+        xmit_done = threading.Event()
         stop = threading.Event()
-        sk = socket.socket(icmp.family, socket.SOCK_RAW, icmp.proto)
+        sk = _open_socket(icmp, ident)
         try:
             recv_thread = threading.Thread(target=self.__recv_probe,
                                            args=(sk,
-                                                 icmp,
                                                  host_ip,
                                                  count * hop_limit,
                                                  timeout,
-                                                 ident,
                                                  xmit_records,
                                                  recv_records,
+                                                 xmit_done,
                                                  stop))
             recv_thread.start()
             try:
@@ -211,8 +382,8 @@ class traceroute:
                                   sockaddr,
                                   count,
                                   hop_limit,
-                                  ident,
                                   xmit_records)
+                xmit_done.set()
                 recv_thread.join()
             finally:
                 # the thread is still running if an error occurred
