@@ -6,6 +6,8 @@ This is a traceroute module written in Python. The module sends speculative prob
 
 # Installation
 
+Python 3.11 or later is required.
+
 ```
 $ sudo pip install tsubame
 ```
