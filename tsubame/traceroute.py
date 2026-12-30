@@ -19,8 +19,8 @@ import time
 def resolve(host, family=socket.AF_UNSPEC):
     """Returns (family, sockaddr) of the host.
 
-    IPv4 is preferred if the host has both IPv4 and IPv6 addresses and
-    the family is not specified.
+    The first address in the order of the operating system is used, so the
+    family follows its preference unless specified.
     """
     if family not in (socket.AF_UNSPEC, socket.AF_INET, socket.AF_INET6):
         raise ValueError('the "family" argument must be AF_UNSPEC, AF_INET or AF_INET6')
@@ -31,8 +31,7 @@ def resolve(host, family=socket.AF_UNSPEC):
              not info[4][0].lower().startswith('::ffff:')]
     if not addrs:
         raise OSError('no IPv4 or IPv6 address was found')
-    # min() keeps the resolver's order within the same family
-    return min(addrs, key=lambda a: a[0] != socket.AF_INET)
+    return addrs[0]
 
 
 class _ICMPv4:

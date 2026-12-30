@@ -554,9 +554,11 @@ class HelperTest(unittest.TestCase):
         mapped = info(socket.AF_INET6, '::ffff:192.0.2.1')
         with mock.patch.object(module.socket, 'getaddrinfo') as getaddrinfo:
             getaddrinfo.return_value = [v6, v4]
-            self.assertEqual(module.resolve('host')[0], socket.AF_INET)
-            getaddrinfo.return_value = [v6]
-            self.assertEqual(module.resolve('host')[0], socket.AF_INET6)
+            self.assertEqual(module.resolve('host'), (v6[0], v6[4]))
+            getaddrinfo.return_value = [v4, v6]
+            self.assertEqual(module.resolve('host'), (v4[0], v4[4]))
+            getaddrinfo.return_value = [mapped, v4]
+            self.assertEqual(module.resolve('host'), (v4[0], v4[4]))
             getaddrinfo.return_value = [mapped]
             with self.assertRaises(OSError):
                 module.resolve('192.0.2.1', socket.AF_INET6)
