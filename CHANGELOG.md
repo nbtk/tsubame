@@ -10,6 +10,10 @@
 - Parallel calls of `probe()` to the same target in the same process could mix up their responses unless `ident` was set.
 - `timeout=0` discarded responses that had already been received.
 
+### Changed
+
+- Without privileges on Linux, sending waits for a full send buffer for `timeout` or 0.5 seconds in total, whichever is longer. It was always 0.5 seconds.
+
 ## 0.9.0
 
 ### Incompatible changes
