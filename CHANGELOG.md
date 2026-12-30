@@ -2,8 +2,6 @@
 
 ## 0.9.1
 
-0.9.0 was not published. Its changes are included here.
-
 ### Incompatible changes
 
 - Python 3.11 or later is required.
