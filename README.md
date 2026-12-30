@@ -77,21 +77,23 @@ e.g.
 ('192.168.1.1', 0.0011992454528808594, False)
 ```
 
-The item also has the `unreachable` attribute. It is `None`, or one of the following strings if the response is a destination unreachable message.
+The item also has the `unreachable` attribute. It is `None`, or one of the following strings if the response is a destination unreachable message. They follow the notation of the `traceroute` command on Linux, except that port unreachable is also reported.
 
 | `unreachable` | Meaning |
 | --- | --- |
 | `!N` | Network unreachable, or no route |
-| `!H` | Host unreachable, or address unreachable |
+| `!H` | Host unreachable, address unreachable, or beyond scope of source address |
 | `!P` | Protocol unreachable |
 | `!F` | Fragmentation needed |
 | `!S` | Source route failed |
-| `!X` | Administratively prohibited, or rejected by policy |
+| `!X` | Administratively prohibited |
 | `!V` | Host precedence violation |
 | `!C` | Precedence cutoff in effect |
-| `!<number>` | Other ICMP codes, such as `!3` (IPv4) and `!4` (IPv6) for port unreachable |
+| `!<code>` | Other ICMP codes in angle brackets, such as `!<3>` (IPv4) and `!<4>` (IPv6) for port unreachable |
 
 `is_target` is `True` if the target itself sent the message.
+
+The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON. Refer to the attribute to distinguish the reasons.
 
 else
 ```
@@ -120,6 +122,13 @@ traceroute to example.com (93.184.216.34), 32 hops max
 If a destination unreachable message is received, the string in the table above is printed after the delay.
 ```
  3  192.0.2.1  1.146 ms !H  1.374 ms !H  1.616 ms !H
+```
+
+Routers limit the rate of these messages, so some of them can be missing. If the hops just before it are `*`, the router may actually be at one of those hops.
+
+Use the `-w` option to change the time to wait for the next response, which is 1 second by default. A router usually takes about 3 seconds to report that a host on its network does not exist, so a longer time is needed to see it.
+```
+$ sudo tsubame -w 5 example.com
 ```
 
 Use the `-4` or `-6` option to specify the IP version.

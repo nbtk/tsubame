@@ -49,7 +49,7 @@ class _ICMPv4:
     TIME_EXCEEDED = b'\x0b\x00'
 
     DEST_UNREACHABLE = 3  # icmp type
-    # the notation of the traceroute command for each code
+    # the notation of the traceroute command on linux for each code
     UNREACHABLE_CODES = {0: '!N', 1: '!H', 2: '!P', 4: '!F', 5: '!S',
                          6: '!N', 7: '!H', 8: '!N', 9: '!X', 10: '!X',
                          11: '!N', 12: '!H', 13: '!X', 14: '!V', 15: '!C'}
@@ -93,8 +93,8 @@ class _ICMPv6:
     TIME_EXCEEDED = b'\x03\x00'
 
     DEST_UNREACHABLE = 1  # icmpv6 type
-    # the notation of the traceroute command for each code
-    UNREACHABLE_CODES = {0: '!N', 1: '!X', 3: '!H', 5: '!X', 6: '!X'}
+    # the notation of the traceroute command on linux for each code
+    UNREACHABLE_CODES = {0: '!N', 1: '!X', 2: '!H', 3: '!H'}
 
     @staticmethod
     def strip_header(msg):
@@ -123,7 +123,7 @@ def _parse_error(icmp, icmp_type_code):
         return True, None
     if len(icmp_type_code) == 2 and icmp_type_code[0] == icmp.DEST_UNREACHABLE:
         code = icmp_type_code[1]
-        return True, icmp.UNREACHABLE_CODES.get(code, '!%d' % code)
+        return True, icmp.UNREACHABLE_CODES.get(code, '!<%d>' % code)
     return False, None
 
 
@@ -131,7 +131,8 @@ class Response(tuple):
     """(from_addr, delay_sec, is_target) with the "unreachable" attribute.
 
     The attribute is None, or a str such as "!H" if the response is a
-    destination unreachable message.
+    destination unreachable message. It is not compared, because the class
+    is compatible with a tuple of the three items.
     """
 
     def __new__(cls, addr, delay, is_target, unreachable=None):
@@ -454,6 +455,32 @@ class traceroute:
         return results
 
 
+def _last_hop_to_print(results):
+    """Returns the index of the last hop where something new was received.
+
+    The same router rejects all the probes with higher hop limits, too, so
+    only its first destination unreachable message is new.
+    """
+    last = -1
+    rejecting_addrs = set()
+    for index, seq_results in enumerate(results):
+        for result in seq_results:
+            if result is None:
+                continue
+            if result.unreachable is None or result[0] not in rejecting_addrs:
+                last = index
+            if result.unreachable is not None:
+                rejecting_addrs.add(result[0])
+    return last
+
+
+def _timeout_arg(value):
+    timeout = float(value)
+    if not 0 <= timeout < float('inf'):
+        raise ValueError
+    return timeout
+
+
 def main():
     parser = argparse.ArgumentParser(prog='tsubame',
                                      description='Quick Traceroute')
@@ -462,6 +489,10 @@ def main():
                        const=socket.AF_INET, help='use IPv4')
     group.add_argument('-6', dest='family', action='store_const',
                        const=socket.AF_INET6, help='use IPv6')
+    parser.add_argument('-w', dest='timeout', type=_timeout_arg, default=1.0,
+                        metavar='SECONDS',
+                        help='time to wait for the next response '
+                             '(default: %(default)s)')
     parser.add_argument('host', help='target host name or IP address')
     parser.set_defaults(family=socket.AF_UNSPEC)
     args = parser.parse_args()
@@ -480,15 +511,12 @@ def main():
     print('traceroute to %s (%s), %s hops max' %
           (args.host, host, hop_limit))
     try:
-        results = traceroute().probe(host, hop_limit, count)
+        results = traceroute().probe(host, hop_limit, count, args.timeout)
     except Exception as e:
         print('an error occurred while sending probe packets: %s' % e, file=sys.stderr)
         return 1
-    # the last hop where something other than destination unreachable was
-    # received. hops after a destination unreachable are printed up to here.
-    last_ttl = max((ttl for ttl, seq_results in enumerate(results)
-                    if any(x is not None and x.unreachable is None
-                           for x in seq_results)), default=-1)
+    # hops after a destination unreachable are printed up to here
+    last_ttl = _last_hop_to_print(results)
     reached = False
     unreachable = False
     no_reply = '*'
