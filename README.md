@@ -2,7 +2,7 @@
 
 # Overview
 
-This is a traceroute module written in Python. The module sends speculative probe packets and gets the results immediately. Currently, only IPv4 ICMP echo requests are supported as probe packets.
+This is a traceroute module written in Python. The module sends speculative probe packets and gets the results immediately. ICMP echo requests over IPv4 and IPv6 are supported as probe packets.
 
 # Installation
 
@@ -16,12 +16,14 @@ You need to have super user privileges or set CAP_NET_RAW capability to the Pyth
 
 ## Programing Interface
 ```python
+import socket
 from tsubame import traceroute
 
 host = 'example.com'
 tr = traceroute()
 
-results = tr.probe(host, hop_limit=8, count=1, timeout=1.0, ident=None)
+results = tr.probe(host, hop_limit=8, count=1, timeout=1.0, ident=None,
+                   family=socket.AF_UNSPEC)
 ```
 
 ### host
@@ -36,9 +38,17 @@ Maximum number of hops. It must be an integer from 1 to 64.
 
 The number of probe packets for each hop. It must be an integer from 1 to 4.
 
+### timeout
+
+Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period.
+
 ### ident
 
 Identifier for parallel execution. The size must be 2 bytes. A unique value must be set for each traceroute context. By default, the PID will be set.
+
+### family
+
+Address family. `socket.AF_INET` for IPv4 or `socket.AF_INET6` for IPv6. By default (`socket.AF_UNSPEC`), it is chosen from the addresses of the host, and IPv4 is preferred if the host has both.
 
 ## Result Structure
 
@@ -87,3 +97,7 @@ traceroute to example.com (93.184.216.34), 32 hops max
 10  93.184.216.34  127.130 ms  127.199 ms  129.053 ms
 ```
 
+Use the `-4` or `-6` option to specify the IP version.
+```
+$ sudo tsubame -6 example.com
+```
