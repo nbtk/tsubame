@@ -3,7 +3,7 @@
 __author__ = "NBTK"
 __copyright__ = "Copyright 2022, NBTK"
 __license__ = "BSD-3-Clause"
-__version__ = "1.0"
+__version__ = "0.8.2"
 
 import argparse
 import threading
@@ -23,7 +23,9 @@ def resolve(host, family=socket.AF_UNSPEC):
         raise ValueError('the "family" argument must be AF_UNSPEC, AF_INET or AF_INET6')
     addrs = [(info[0], info[4])
              for info in socket.getaddrinfo(host, None, family, socket.SOCK_RAW)
-             if info[0] in (socket.AF_INET, socket.AF_INET6)]
+             if info[0] in (socket.AF_INET, socket.AF_INET6) and
+             # ipv4-mapped addresses are unreachable with icmpv6
+             not info[4][0].lower().startswith('::ffff:')]
     if not addrs:
         raise OSError('no IPv4 or IPv6 address was found')
     # min() keeps the resolver's order within the same family
@@ -48,10 +50,15 @@ class _ICMPv4:
     @staticmethod
     def parse_original(dgram):
         # returns the destination address and the payload
+        if len(dgram) < 20:
+            # truncated, it matches no probe
+            return b'', b''
         return dgram[16:20], dgram[(dgram[0] & 0x0f) * 4:]
 
     @staticmethod
     def checksum(msg):
+        if len(msg) % 2:
+            msg += b'\x00'
         csum = 0
         for i in range(0, len(msg), 2):
             csum += int.from_bytes(msg[i: i + 2], sys.byteorder)
@@ -87,6 +94,9 @@ class _ICMPv6:
 
 
 class traceroute:
+    # the receiver checks if it should stop at this interval in seconds
+    __POLL_INTERVAL = 0.1
+
     # icmp echo requests will be xmited with this message
     __ECHO_MSG = b'underway on nuclear power'
 
@@ -96,21 +106,19 @@ class traceroute:
         return socket.inet_pton(family, addr.split('%')[0])
 
     def __recv_probe(self, sk, icmp, host_ip, total, timeout, ident,
-                     recv_records):
-        # irrelevant messages, such as neighbor discovery, neither count as
-        # responses nor extend the timeout
+                     xmit_records, recv_records, stop):
+        # only the first response to each xmited probe counts and extends the
+        # timeout, so that other messages can neither end nor prolong receiving
         last = time.monotonic()
-        while len(recv_records) < total:
-            try:
-                if timeout is not None:
-                    remaining = last + timeout - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    sk.settimeout(remaining)
-                msg, sockaddr = sk.recvfrom(4096)
-            except OSError:
-                # timed out, or the socket was closed due to an xmit error
+        while len(recv_records) < total and not stop.is_set():
+            remaining = last + timeout - time.monotonic()
+            if remaining <= 0:
                 break
+            sk.settimeout(min(remaining, self.__POLL_INTERVAL))
+            try:
+                msg, sockaddr = sk.recvfrom(4096)
+            except socket.timeout:
+                continue
             recv_timestamp = time.monotonic()
             addr = sockaddr[0]
             reached = False
@@ -130,13 +138,16 @@ class traceroute:
                 # the xmited message was sent by someone else
                 continue
             record = icmp_msg[6:8]
+            if record not in xmit_records or record in recv_records:
+                # not xmited yet, or a duplicate
+                continue
             recv_records[record] = (recv_timestamp,
                                     addr,
                                     reached)
             last = time.monotonic()
 
-    def __xmit_probe(self, sk, icmp, sockaddr, count, hop_limit, ident):
-        xmit_records = []
+    def __xmit_probe(self, sk, icmp, sockaddr, count, hop_limit, ident,
+                     xmit_records):
         for ttl in range(1, hop_limit + 1):
             sk.setsockopt(*icmp.hop_limit_opt, ttl)
             for seq in range(1, count + 1):
@@ -144,10 +155,9 @@ class traceroute:
                 msg = ident + record + self.__ECHO_MSG
                 csum = icmp.checksum(icmp.ECHO_REQUEST + msg)
                 msg = icmp.ECHO_REQUEST + csum + msg
-                xmit_records.append((record, time.monotonic()))
+                xmit_records[record] = time.monotonic()
                 # the port number must be 0 for raw ipv6 sockets on linux
                 sk.sendto(msg, sockaddr)
-        return xmit_records
 
     def probe(self, host, hop_limit=8, count=1, timeout=1.0, ident=None,
               family=socket.AF_UNSPEC):
@@ -166,6 +176,12 @@ class traceroute:
         if count < 1 or count > 4:
             raise ValueError('the "count" argument must be an int from 1 to 4 but ' +
                              str(count) + ' was given')
+        if not isinstance(timeout, (int, float)):
+            raise TypeError('the "timeout" argument must be int type or float type but ' +
+                            type(timeout).__name__ + ' type was given')
+        if not 0 <= timeout < float('inf'):
+            raise ValueError('the "timeout" argument must be a finite number of 0 or more but ' +
+                             str(timeout) + ' was given')
         if ident is None:
             ident = (os.getpid() & 0xffff).to_bytes(2, 'big')
         if not (isinstance(ident, bytes) or isinstance(ident, bytearray)):
@@ -173,10 +189,11 @@ class traceroute:
                             type(ident).__name__ + ' type was given')
         if len(ident) != 2:
             raise ValueError('the size of "ident" argument must be 2 bytes')
+        xmit_records = {}  # the xmit timestamps in order of transmission
         recv_records = {}  # the resluts will be stored to this map
+        stop = threading.Event()
         sk = socket.socket(icmp.family, socket.SOCK_RAW, icmp.proto)
         try:
-            sk.settimeout(timeout)
             recv_thread = threading.Thread(target=self.__recv_probe,
                                            args=(sk,
                                                  icmp,
@@ -184,21 +201,27 @@ class traceroute:
                                                  count * hop_limit,
                                                  timeout,
                                                  ident,
-                                                 recv_records))
+                                                 xmit_records,
+                                                 recv_records,
+                                                 stop))
             recv_thread.start()
-            xmit_records = self.__xmit_probe(sk,
-                                             icmp,
-                                             sockaddr,
-                                             count,
-                                             hop_limit,
-                                             ident)
-            recv_thread.join()
-        except Exception as error:
-            raise error
+            try:
+                self.__xmit_probe(sk,
+                                  icmp,
+                                  sockaddr,
+                                  count,
+                                  hop_limit,
+                                  ident,
+                                  xmit_records)
+                recv_thread.join()
+            finally:
+                # the thread is still running if an error occurred
+                stop.set()
+                recv_thread.join()
         finally:
             sk.close()
         results = [[] for i in range(hop_limit)]
-        for record, xmit_timestamp in xmit_records:
+        for record, xmit_timestamp in xmit_records.items():
             ttl = record[0]
             try:
                 recv_timestamp, addr, reached = recv_records[record]
@@ -252,7 +275,8 @@ def main():
         for result in seq_results:
             addr = no_reply
             if result is not None:
-                addr, delay, reached = result
+                addr, delay, is_target = result
+                reached = reached or is_target
             if prev_addr is not None and addr != prev_addr:
                 print('\n   ', end='')
             if addr is None:

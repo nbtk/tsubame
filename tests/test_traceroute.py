@@ -1,0 +1,243 @@
+import contextlib
+import io
+import os
+import socket
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+
+import tsubame  # noqa: E402
+
+# the class hides the module of the same name in the package
+module = sys.modules['tsubame.traceroute']
+
+TARGETS = {socket.AF_INET: '192.0.2.99', socket.AF_INET6: '2001:db8::99'}
+ROUTERS = {socket.AF_INET: '192.0.2.1', socket.AF_INET6: '2001:db8::1'}
+
+
+class FakeSocket:
+    """A raw icmp socket. on_send(sk, probe) decides what is received."""
+
+    def __init__(self, on_send, family):
+        self.on_send = on_send
+        self.v6 = family == socket.AF_INET6
+        self.family = family
+        self.target = TARGETS[family]
+        self.router = ROUTERS[family]
+        self.queue = []
+        self.cond = threading.Condition()
+        self.timeout = None
+        self.hop_limit = None
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def setsockopt(self, level, option, value):
+        self.hop_limit = value
+
+    def close(self):
+        pass
+
+    def sendto(self, msg, sockaddr):
+        self.on_send(self, msg)
+
+    def recvfrom(self, size):
+        with self.cond:
+            if not self.cond.wait_for(lambda: self.queue, self.timeout):
+                raise socket.timeout('timed out')
+            return self.queue.pop(0)
+
+    def ip_header(self, dst):
+        packed = socket.inet_pton(self.family, dst)
+        if self.v6:
+            return b'\x60' + bytes(23) + packed
+        return b'\x45' + bytes(15) + packed
+
+    def receive(self, icmp_msg, addr):
+        if not self.v6:
+            icmp_msg = self.ip_header(addr) + icmp_msg
+        with self.cond:
+            self.queue.append((icmp_msg, (addr, 0)))
+            self.cond.notify()
+
+    def reply(self, probe):
+        self.receive((b'\x81\x00' if self.v6 else b'\x00\x00') + probe[2:],
+                     self.target)
+
+    def exceed(self, original):
+        self.receive((b'\x03\x00' if self.v6 else b'\x0b\x00') + bytes(6) +
+                     original, self.router)
+
+
+class ProbeTest(unittest.TestCase):
+    def probe(self, family, on_send, hop_limit=4, count=1, timeout=0.3):
+        with mock.patch.object(module.socket, 'socket',
+                               lambda f, t, p: FakeSocket(on_send, f)):
+            return tsubame.traceroute().probe(TARGETS[family], hop_limit,
+                                              count, timeout)
+
+    def each_family(self):
+        for family in TARGETS:
+            with self.subTest(family=family):
+                yield family
+
+    def assert_all_answered(self, results):
+        self.assertNotIn(None, [x for hop in results for x in hop])
+
+    def test_route(self):
+        def on_send(sk, probe):
+            if sk.hop_limit < 3:
+                sk.exceed(sk.ip_header(sk.target) + probe)
+            else:
+                sk.reply(probe)
+
+        for family in self.each_family():
+            results = self.probe(family, on_send, count=2)
+            self.assertEqual([[(x[0], x[2]) for x in hop] for hop in results],
+                             [[(ROUTERS[family], False)] * 2] * 2 +
+                             [[(TARGETS[family], True)] * 2] * 2)
+
+    def test_irrelevant_messages_do_not_count(self):
+        def on_send(sk, probe):
+            for _ in range(5):
+                sk.receive(b'\x87\x00' + bytes(22), sk.router)
+                sk.receive(probe, sk.target)
+            sk.reply(probe)
+
+        for family in self.each_family():
+            self.assert_all_answered(self.probe(family, on_send))
+
+    def test_truncated_time_exceeded(self):
+        def on_send(sk, probe):
+            original = sk.ip_header(sk.target) + probe
+            for size in range(len(original) - len(probe) + 8):
+                sk.exceed(original[:size])
+            sk.reply(probe)
+
+        for family in self.each_family():
+            results = self.probe(family, on_send)
+            self.assert_all_answered(results)
+            self.assertTrue(all(hop[0][2] for hop in results))
+
+    def test_duplicates_do_not_extend_timeout(self):
+        for family in self.each_family():
+            stop = threading.Event()
+            threads = []
+
+            def repeat(sk, probe):
+                while not stop.is_set():
+                    sk.reply(probe)
+                    stop.wait(0.05)
+
+            def on_send(sk, probe):
+                if sk.hop_limit == 1:
+                    threads.append(threading.Thread(target=repeat,
+                                                    args=(sk, probe)))
+                    threads[0].start()
+
+            # stops the duplicates anyway so that a failure does not hang
+            timer = threading.Timer(3, stop.set)
+            timer.start()
+            start = time.monotonic()
+            results = self.probe(family, on_send)
+            elapsed = time.monotonic() - start
+            timer.cancel()
+            stop.set()
+            threads[0].join()
+            self.assertLess(elapsed, 1.5)
+            self.assertLess(results[0][0][1], 0.2)
+            self.assertEqual(results[1:], [[None]] * 3)
+
+    def test_response_before_transmission_is_ignored(self):
+        def on_send(sk, probe):
+            if sk.hop_limit == 1:
+                sk.reply(probe[:6] + b'\x04\x01' + probe[8:])
+                time.sleep(0.05)
+                sk.reply(probe)
+
+        for family in self.each_family():
+            results = self.probe(family, on_send)
+            self.assertIsNotNone(results[0][0])
+            self.assertEqual(results[1:], [[None]] * 3)
+
+    def test_transmission_error_stops_receiver(self):
+        def on_send(sk, probe):
+            raise OSError('no route to host')
+
+        for family in self.each_family():
+            before = threading.active_count()
+            start = time.monotonic()
+            with self.assertRaisesRegex(OSError, 'no route to host'):
+                self.probe(family, on_send, timeout=2)
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertEqual(threading.active_count(), before)
+
+    def test_late_response_within_timeout(self):
+        # longer than the polling interval of the receiver
+        def on_send(sk, probe):
+            if sk.hop_limit == 4:
+                threading.Timer(0.35, sk.reply, (probe,)).start()
+
+        for family in self.each_family():
+            results = self.probe(family, on_send, timeout=1)
+            self.assertIsNotNone(results[3][0])
+
+    def test_invalid_timeout(self):
+        for timeout, error in ((None, TypeError), ('1', TypeError),
+                               (-1, ValueError), (float('nan'), ValueError),
+                               (float('inf'), ValueError)):
+            with self.subTest(timeout=timeout), self.assertRaises(error):
+                self.probe(socket.AF_INET, lambda sk, probe: sk.reply(probe),
+                           timeout=timeout)
+
+
+class HelperTest(unittest.TestCase):
+    def test_checksum_on_both_byte_orders(self):
+        for msg in (bytes(range(1, 9)), bytes(range(1, 10))):
+            padded = msg + bytes(len(msg) % 2)
+            total = sum(int.from_bytes(padded[i:i + 2], 'big')
+                        for i in range(0, len(padded), 2))
+            expected = (~total & 0xffff).to_bytes(2, 'big')
+            for order in ('little', 'big'):
+                with self.subTest(size=len(msg), order=order), \
+                        mock.patch.object(module.sys, 'byteorder', order):
+                    self.assertEqual(module._ICMPv4.checksum(msg), expected)
+
+    def test_resolve(self):
+        def info(family, addr):
+            return family, socket.SOCK_RAW, 0, '', (addr, 0)
+
+        v4 = info(socket.AF_INET, '192.0.2.1')
+        v6 = info(socket.AF_INET6, '2001:db8::1')
+        mapped = info(socket.AF_INET6, '::ffff:192.0.2.1')
+        with mock.patch.object(module.socket, 'getaddrinfo') as getaddrinfo:
+            getaddrinfo.return_value = [v6, v4]
+            self.assertEqual(module.resolve('host')[0], socket.AF_INET)
+            getaddrinfo.return_value = [v6]
+            self.assertEqual(module.resolve('host')[0], socket.AF_INET6)
+            getaddrinfo.return_value = [mapped]
+            with self.assertRaises(OSError):
+                module.resolve('192.0.2.1', socket.AF_INET6)
+
+
+class MainTest(unittest.TestCase):
+    def test_stops_at_target_even_if_router_answers_last(self):
+        target = TARGETS[socket.AF_INET]
+        router = ROUTERS[socket.AF_INET]
+        results = [[(target, 0.001, True), (router, 0.001, False)],
+                   [(target, 0.001, True)] * 2]
+        out = io.StringIO()
+        with mock.patch.object(module.traceroute, 'probe',
+                               return_value=results), \
+                mock.patch.object(sys, 'argv', ['tsubame', target]), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(module.main(), 0)
+        self.assertNotIn('\n 2 ', out.getvalue())
+
+
+if __name__ == '__main__':
+    unittest.main()

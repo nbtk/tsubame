@@ -1,13 +1,17 @@
+import re
 import setuptools
 
 
 with open('README.md', 'r') as f:
     long_description = f.read()
 
+with open('tsubame/traceroute.py', 'r') as f:
+    version = re.search(r'^__version__ = "(.+)"$', f.read(), re.M).group(1)
+
 
 setuptools.setup(
     name='tsubame',
-    version='0.8.2',
+    version=version,
     description='Quick Traceroute',
     long_description=long_description,
     long_description_content_type='text/markdown',

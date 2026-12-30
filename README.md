@@ -38,6 +38,10 @@ Maximum number of hops. It must be an integer from 1 to 64.
 
 The number of probe packets for each hop. It must be an integer from 1 to 4.
 
+### timeout
+
+Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period.
+
 ### ident
 
 Identifier for parallel execution. The size must be 2 bytes. A unique value must be set for each traceroute context. By default, the PID will be set.
