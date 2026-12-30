@@ -44,7 +44,7 @@ The number of probe packets for each hop. It must be an integer from 1 to 4.
 
 ### timeout
 
-Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period.
+Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period after the last probe packet is sent.
 
 ### ident
 
