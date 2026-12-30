@@ -14,6 +14,8 @@ $ sudo pip install tsubame
 ## Permission
 You need to have super user privileges or set CAP_NET_RAW capability to the Python interpreter binary.
 
+On Linux, neither is needed if the `net.ipv4.ping_group_range` sysctl parameter includes one of your groups, which many distributions allow by default. It applies to both IPv4 and IPv6. Without privileges, `tsubame` uses ICMP datagram sockets instead of raw sockets automatically.
+
 ## Programing Interface
 ```python
 import socket
@@ -44,7 +46,7 @@ Seconds to wait for the next response. It must be a finite number of 0 or more. 
 
 ### ident
 
-Identifier for parallel execution. The size must be 2 bytes. A unique value must be set for each traceroute context. By default, the PID will be set.
+Identifier for parallel execution. The size must be 2 bytes. A unique value must be set for each traceroute context. By default, the PID will be set. When running without privileges on Linux, the kernel chooses an unused value by default, and an error is raised if the given value is used by another socket.
 
 ### family
 

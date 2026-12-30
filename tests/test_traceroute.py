@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -193,6 +194,140 @@ class ProbeTest(unittest.TestCase):
             with self.subTest(timeout=timeout), self.assertRaises(error):
                 self.probe(socket.AF_INET, lambda sk, probe: sk.reply(probe),
                            timeout=timeout)
+
+
+class FakePingSocket:
+    """A linux icmp datagram socket. route(ttl) returns the router or None."""
+
+    def __init__(self, family, route, send_errors=0):
+        self.family = family
+        self.v6 = family == socket.AF_INET6
+        self.route = route
+        self.send_errors = send_errors
+        self.errors = []
+        self.replies = []
+        self.cond = threading.Condition()
+        self.port = None
+        self.closed = False
+
+    def setsockopt(self, level, option, value):
+        self.hop_limit = value
+
+    def bind(self, sockaddr):
+        self.port = sockaddr[1] or 0x1234
+
+    def getsockname(self):
+        return '', self.port
+
+    def close(self):
+        self.closed = True
+
+    def register(self, sk, events):
+        pass
+
+    def poll(self, timeout):
+        with self.cond:
+            return self.cond.wait_for(lambda: self.errors or self.replies,
+                                      timeout / 1000)
+
+    def sendto(self, msg, sockaddr):
+        if self.send_errors:
+            self.send_errors -= 1
+            raise OSError('no route to host')
+        router = self.route(self.hop_limit)
+        with self.cond:
+            if router is None:
+                echo_reply = b'\x81\x00' if self.v6 else b'\x00\x00'
+                self.replies.append((echo_reply + msg[2:], sockaddr))
+            else:
+                self.errors.append(self.error(msg, sockaddr, router))
+            self.cond.notify()
+
+    def error(self, msg, sockaddr, router, icmp_type=None):
+        if icmp_type is None:
+            icmp_type = 3 if self.v6 else 11
+        data = struct.pack('=IBBBBII', 113, 3 if self.v6 else 2, icmp_type,
+                           0, 0, 0, 0)
+        data += bytes(8 if self.v6 else 4)
+        data += socket.inet_pton(self.family, router) + bytes(8)
+        option = (41, 25) if self.v6 else (0, 11)
+        return msg, [option + (data,)], 0, sockaddr
+
+    def recvmsg(self, size, ancsize, flags):
+        with self.cond:
+            if not self.errors:
+                raise BlockingIOError
+            return self.errors.pop(0)
+
+    def recvfrom(self, size, flags):
+        with self.cond:
+            if not self.replies:
+                raise BlockingIOError
+            return self.replies.pop(0)
+
+
+class UnprivilegedTest(unittest.TestCase):
+    def probe(self, family, fake, platform='linux', dgram_error=None, **kwargs):
+        def open_socket(f, socket_type, proto):
+            if socket_type == socket.SOCK_RAW:
+                raise PermissionError('raw')
+            if dgram_error:
+                raise dgram_error
+            return fake
+
+        with mock.patch.object(module.socket, 'socket', open_socket), \
+                mock.patch.object(module.select, 'poll', lambda: fake,
+                                  create=True), \
+                mock.patch.object(module.sys, 'platform', platform), \
+                mock.patch.object(module.socket, 'MSG_DONTWAIT', 0x40,
+                                  create=True):
+            return tsubame.traceroute().probe(TARGETS[family], 4, 2, 0.3,
+                                              **kwargs)
+
+    def test_route(self):
+        for family in TARGETS:
+            # pending errors of previous probes make sendto() fail
+            for send_errors in (0, 3):
+                with self.subTest(family=family, send_errors=send_errors):
+                    router = ROUTERS[family]
+                    fake = FakePingSocket(
+                        family, lambda ttl: router if ttl < 3 else None,
+                        send_errors)
+                    results = self.probe(family, fake)
+                    self.assertEqual(
+                        [[(x[0], x[2]) for x in hop] for hop in results],
+                        [[(router, False)] * 2] * 2 +
+                        [[(TARGETS[family], True)] * 2] * 2)
+                    self.assertTrue(fake.closed)
+
+    def test_ident(self):
+        for ident, port in ((None, 0x1234), (b'\xab\xcd', 0xabcd)):
+            with self.subTest(ident=ident):
+                fake = FakePingSocket(socket.AF_INET, lambda ttl: None)
+                results = self.probe(socket.AF_INET, fake, ident=ident)
+                self.assertEqual(fake.port, port)
+                self.assertNotIn(None, [x for hop in results for x in hop])
+
+    def test_other_errors_are_ignored(self):
+        for family in TARGETS:
+            with self.subTest(family=family):
+                fake = FakePingSocket(family, lambda ttl: ROUTERS[family])
+                error = fake.error
+                fake.error = lambda *args: error(*args, icmp_type=1)
+                self.assertEqual(self.probe(family, fake), [[None] * 2] * 4)
+
+    def test_permanent_send_error(self):
+        fake = FakePingSocket(socket.AF_INET, lambda ttl: None, 10 ** 9)
+        with self.assertRaisesRegex(OSError, 'no route to host'):
+            self.probe(socket.AF_INET, fake)
+        self.assertTrue(fake.closed)
+
+    def test_not_permitted(self):
+        for platform, dgram_error in (('linux', PermissionError('dgram')),
+                                      ('darwin', None)):
+            with self.subTest(platform=platform), \
+                    self.assertRaisesRegex(PermissionError, 'raw'):
+                self.probe(socket.AF_INET, None, platform, dgram_error)
 
 
 class HelperTest(unittest.TestCase):
