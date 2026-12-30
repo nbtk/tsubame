@@ -1,6 +1,8 @@
 import contextlib
+import copy
 import io
 import os
+import pickle
 import socket
 import struct
 import sys
@@ -73,6 +75,10 @@ class FakeSocket:
         self.receive((b'\x03\x00' if self.v6 else b'\x0b\x00') + bytes(6) +
                      original, self.router)
 
+    def reject(self, probe, code, addr):
+        self.receive(bytes((1 if self.v6 else 3, code)) + bytes(6) +
+                     self.ip_header(self.target) + probe, addr)
+
 
 class ProbeTest(unittest.TestCase):
     def probe(self, family, on_send, hop_limit=4, count=1, timeout=0.3):
@@ -101,6 +107,20 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual([[(x[0], x[2]) for x in hop] for hop in results],
                              [[(ROUTERS[family], False)] * 2] * 2 +
                              [[(TARGETS[family], True)] * 2] * 2)
+
+    def test_destination_unreachable(self):
+        for family in self.each_family():
+            codes = [1, 200] if family == socket.AF_INET else [3, 200]
+            for addr in (ROUTERS[family], TARGETS[family]):
+                def on_send(sk, probe):
+                    sk.reject(probe, codes[probe[7] - 1], addr)
+
+                results = self.probe(family, on_send, count=2)
+                self.assertEqual(
+                    [[(x[0], x[2], x.unreachable) for x in hop]
+                     for hop in results],
+                    [[(addr, addr == TARGETS[family], '!H'),
+                      (addr, addr == TARGETS[family], '!200')]] * 4)
 
     def test_irrelevant_messages_do_not_count(self):
         def on_send(sk, probe):
@@ -243,11 +263,11 @@ class FakePingSocket:
                 self.errors.append(self.error(msg, sockaddr, router))
             self.cond.notify()
 
-    def error(self, msg, sockaddr, router, icmp_type=None):
+    def error(self, msg, sockaddr, router, icmp_type=None, code=0):
         if icmp_type is None:
             icmp_type = 3 if self.v6 else 11
         data = struct.pack('=IBBBBII', 113, 3 if self.v6 else 2, icmp_type,
-                           0, 0, 0, 0)
+                           code, 0, 0, 0)
         data += bytes(8 if self.v6 else 4)
         data += socket.inet_pton(self.family, router) + bytes(8)
         option = (41, 25) if self.v6 else (0, 11)
@@ -308,12 +328,27 @@ class UnprivilegedTest(unittest.TestCase):
                 self.assertEqual(fake.port, port)
                 self.assertNotIn(None, [x for hop in results for x in hop])
 
+    def test_destination_unreachable(self):
+        for family, icmp_type, code in ((socket.AF_INET, 3, 13),
+                                        (socket.AF_INET6, 1, 1)):
+            with self.subTest(family=family):
+                router = ROUTERS[family]
+                fake = FakePingSocket(family, lambda ttl: router)
+                error = fake.error
+                fake.error = lambda *args: error(*args, icmp_type=icmp_type,
+                                                 code=code)
+                results = self.probe(family, fake)
+                self.assertEqual([[(x[0], x[2], x.unreachable) for x in hop]
+                                  for hop in results],
+                                 [[(router, False, '!X')] * 2] * 4)
+
     def test_other_errors_are_ignored(self):
         for family in TARGETS:
             with self.subTest(family=family):
                 fake = FakePingSocket(family, lambda ttl: ROUTERS[family])
                 error = fake.error
-                fake.error = lambda *args: error(*args, icmp_type=1)
+                # source quench, or parameter problem
+                fake.error = lambda *args: error(*args, icmp_type=4)
                 self.assertEqual(self.probe(family, fake), [[None] * 2] * 4)
 
     def test_permanent_send_error(self):
@@ -359,19 +394,46 @@ class HelperTest(unittest.TestCase):
                 module.resolve('192.0.2.1', socket.AF_INET6)
 
 
+class ResponseTest(unittest.TestCase):
+    def test_compatible_with_tuple(self):
+        response = module.Response('192.0.2.1', 0.001, False, '!H')
+        addr, delay, is_target = response
+        self.assertEqual(response, (addr, delay, is_target))
+        self.assertEqual(len(response), 3)
+        for x in (copy.copy(response), copy.deepcopy(response),
+                  *(pickle.loads(pickle.dumps(response, protocol))
+                    for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1))):
+            self.assertEqual((x, x.unreachable), (response, '!H'))
+
+
 class MainTest(unittest.TestCase):
-    def test_stops_at_target_even_if_router_answers_last(self):
+    def main(self, results):
         target = TARGETS[socket.AF_INET]
-        router = ROUTERS[socket.AF_INET]
-        results = [[(target, 0.001, True), (router, 0.001, False)],
-                   [(target, 0.001, True)] * 2]
         out = io.StringIO()
         with mock.patch.object(module.traceroute, 'probe',
                                return_value=results), \
                 mock.patch.object(sys, 'argv', ['tsubame', target]), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(module.main(), 0)
-        self.assertNotIn('\n 2 ', out.getvalue())
+        return out.getvalue().splitlines()[1:]
+
+    def test_stops_at_target_even_if_router_answers_last(self):
+        target = module.Response(TARGETS[socket.AF_INET], 0.001, True)
+        router = module.Response(ROUTERS[socket.AF_INET], 0.001, False)
+        lines = self.main([[target, router], [target, target]])
+        self.assertFalse([x for x in lines if x.startswith(' 2 ')])
+
+    def test_stops_at_unreachable(self):
+        router = module.Response('192.0.2.1', 0.001, False)
+        rejected = module.Response('192.0.2.2', 0.001, False, '!H')
+        self.assertEqual(self.main([[router], [rejected], [rejected], [None]]),
+                         [' 1  192.0.2.1  1.000 ms',
+                          ' 2  192.0.2.2  1.000 ms !H'])
+        # another path goes further
+        self.assertEqual(self.main([[rejected], [None], [router], [rejected]]),
+                         [' 1  192.0.2.2  1.000 ms !H',
+                          ' 2  *',
+                          ' 3  192.0.2.1  1.000 ms'])
 
 
 if __name__ == '__main__':

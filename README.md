@@ -77,6 +77,22 @@ e.g.
 ('192.168.1.1', 0.0011992454528808594, False)
 ```
 
+The item also has the `unreachable` attribute. It is `None`, or one of the following strings if the response is a destination unreachable message.
+
+| `unreachable` | Meaning |
+| --- | --- |
+| `!N` | Network unreachable, or no route |
+| `!H` | Host unreachable, or address unreachable |
+| `!P` | Protocol unreachable |
+| `!F` | Fragmentation needed |
+| `!S` | Source route failed |
+| `!X` | Administratively prohibited, or rejected by policy |
+| `!V` | Host precedence violation |
+| `!C` | Precedence cutoff in effect |
+| `!<number>` | Other ICMP codes, such as `!3` (IPv4) and `!4` (IPv6) for port unreachable |
+
+`is_target` is `True` if the target itself sent the message.
+
 else
 ```
 None
@@ -99,6 +115,11 @@ traceroute to example.com (93.184.216.34), 32 hops max
 8  62.115.155.89  120.319 ms  121.756 ms  122.066 ms
 9  152.195.85.133  121.776 ms  123.551 ms  123.544 ms
 10  93.184.216.34  127.130 ms  127.199 ms  129.053 ms
+```
+
+If a destination unreachable message is received, the string in the table above is printed after the delay.
+```
+ 3  192.0.2.1  1.146 ms !H  1.374 ms !H  1.616 ms !H
 ```
 
 Use the `-4` or `-6` option to specify the IP version.
