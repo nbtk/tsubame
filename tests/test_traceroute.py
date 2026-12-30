@@ -36,6 +36,18 @@ class FakeSocket:
         self.cond = threading.Condition()
         self.timeout = None
         self.hop_limit = None
+        # sending is blocked until this time
+        self.blocked_until = 0
+
+    def setblocking(self, blocking):
+        self.timeout = None if blocking else 0
+
+    def register(self, sk, events):
+        pass
+
+    def poll(self, timeout):
+        with self.cond:
+            return self.cond.wait_for(lambda: self.queue, timeout / 1000)
 
     def settimeout(self, timeout):
         self.timeout = timeout
@@ -50,6 +62,15 @@ class FakeSocket:
         pass
 
     def sendto(self, msg, sockaddr):
+        # the timeout affects sending, too
+        start = time.monotonic()
+        while time.monotonic() < self.blocked_until:
+            if self.timeout == 0:
+                raise BlockingIOError(errno.EAGAIN, 'full')
+            if (self.timeout is not None and
+                    time.monotonic() - start > self.timeout):
+                raise socket.timeout('timed out')
+            time.sleep(0.001)
         self.on_send(self, msg)
 
     def recvfrom(self, size):
@@ -87,11 +108,14 @@ class FakeSocket:
 
 
 class ProbeTest(unittest.TestCase):
-    def probe(self, family, on_send, hop_limit=4, count=1, timeout=0.3):
-        with mock.patch.object(module.socket, 'socket',
-                               lambda f, t, p: FakeSocket(on_send, f)):
+    def probe(self, family, on_send, hop_limit=4, count=1, timeout=0.3,
+              ident=None):
+        sk = FakeSocket(on_send, family)
+        with mock.patch.object(module.socket, 'socket', lambda f, t, p: sk), \
+                mock.patch.object(module.select, 'poll', lambda: sk,
+                                  create=True):
             return tsubame.traceroute().probe(TARGETS[family], hop_limit,
-                                              count, timeout)
+                                              count, timeout, ident)
 
     def each_family(self):
         for family in TARGETS:
@@ -120,7 +144,7 @@ class ProbeTest(unittest.TestCase):
             codes = [1, 200] if family == socket.AF_INET else [3, 200]
             for addr in (ROUTERS[family], TARGETS[family]):
                 def on_send(sk, probe):
-                    sk.reject(probe, codes[probe[7] - 1], addr)
+                    sk.reject(probe, codes[probe[7] & 3], addr)
 
                 results = self.probe(family, on_send, count=2)
                 self.assertEqual(
@@ -213,7 +237,7 @@ class ProbeTest(unittest.TestCase):
     def test_response_before_transmission_is_ignored(self):
         def on_send(sk, probe):
             if sk.hop_limit == 1:
-                sk.reply(probe[:6] + b'\x04\x01' + probe[8:])
+                sk.reply(probe[:7] + bytes((probe[7] + 4,)) + probe[8:])
                 time.sleep(0.05)
                 sk.reply(probe)
 
@@ -221,6 +245,151 @@ class ProbeTest(unittest.TestCase):
             results = self.probe(family, on_send)
             self.assertIsNotNone(results[0][0])
             self.assertEqual(results[1:], [[None]] * 3)
+
+    def test_response_just_before_transmission_is_ignored(self):
+        # after the probe is recorded, but before it is sent
+        send = module._RawSocket.send
+
+        def delayed_send(sk, msg, sockaddr):
+            sk.sk.reply(msg)
+            time.sleep(0.05)
+            return send(sk, msg, sockaddr)
+
+        with mock.patch.object(module._RawSocket, 'send', delayed_send):
+            for family in self.each_family():
+                results = self.probe(family, lambda sk, probe: None,
+                                     hop_limit=1)
+                self.assertEqual(results, [[None]])
+
+    def test_response_before_send_returns(self):
+        def on_send(sk, probe):
+            sk.reply(probe)
+            time.sleep(0.05)
+
+        for family in self.each_family():
+            self.assert_all_answered(self.probe(family, on_send))
+
+    def test_late_responses_to_previous_call_are_ignored(self):
+        for family in self.each_family():
+            for ident in (None, b'\xab\xcd'):
+                late = []
+                self.probe(family, lambda sk, probe: late.append(probe),
+                           timeout=0, ident=ident)
+                self.assertEqual(len(late), 4)
+
+                def on_send(sk, probe):
+                    if sk.hop_limit == 4:
+                        for x in late:
+                            sk.reply(x)
+
+                results = self.probe(family, on_send, ident=ident)
+                self.assertEqual(results, [[None]] * 4)
+
+    def test_all_probes_are_distinguished(self):
+        probes = set()
+
+        def on_send(sk, probe):
+            self.assertEqual(sk.hop_limit, (len(probes) // 4) + 1)
+            probes.add(probe[6:8])
+            sk.exceed(sk.ip_header(sk.target) + probe)
+
+        results = self.probe(socket.AF_INET, on_send, hop_limit=64, count=4)
+        self.assertEqual(len(probes), 256)
+        self.assertEqual([len(hop) for hop in results], [4] * 64)
+        self.assert_all_answered(results)
+
+    def test_responses_to_others_are_ignored(self):
+        def other_ident(sk, probe):
+            sk.reply(probe[:4] + bytes(x ^ 1 for x in probe[4:6]) + probe[6:])
+
+        def other_source(sk, probe):
+            sk.target = sk.router
+            sk.reply(probe)
+
+        def other_destination(sk, probe):
+            sk.exceed(sk.ip_header(sk.router) + probe)
+
+        for family in self.each_family():
+            for on_send in (other_ident, other_source, other_destination):
+                with self.subTest(on_send=on_send.__name__):
+                    results = self.probe(family, on_send, timeout=0.05)
+                    self.assertEqual(results, [[None]] * 4)
+
+    def test_new_responses_extend_timeout(self):
+        def on_send(sk, probe):
+            threading.Timer(sk.hop_limit * 0.2, sk.reply, (probe,)).start()
+
+        for family in self.each_family():
+            self.assert_all_answered(self.probe(family, on_send, timeout=0.4))
+
+    def test_send_buffer_is_full_for_a_while(self):
+        def on_send(sk, probe):
+            if sk.hop_limit == 1:
+                sk.blocked_until = time.monotonic() + blocked
+            sk.reply(probe)
+
+        for family in self.each_family():
+            # the time to wait is the timeout, or 0.5 seconds if it is longer
+            for blocked, timeout in ((0.3, 0), (0.3, 1), (0.7, 1)):
+                with self.subTest(blocked=blocked, timeout=timeout):
+                    results = self.probe(family, on_send, timeout=timeout)
+                    self.assert_all_answered(results)
+                    self.assertLess(results[1][0][1], 0.1)
+
+    def test_send_buffer_is_always_full(self):
+        def on_send(sk, probe):
+            sk.blocked_until = float('inf')
+            sk.reply(probe)
+
+        for family in self.each_family():
+            start = time.monotonic()
+            results = self.probe(family, on_send)
+            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertIsNotNone(results[0][0])
+            self.assertEqual(results[1:], [[None]] * 3)
+
+    def test_interface_queue_is_full_once(self):
+        def on_send(sk, probe):
+            if not errors:
+                errors.append(OSError(errno.ENOBUFS, 'full'))
+                raise errors[0]
+            sk.reply(probe)
+
+        for family in self.each_family():
+            errors = []
+            self.assert_all_answered(self.probe(family, on_send))
+
+    def test_zero_timeout_reads_all_received(self):
+        for family in self.each_family():
+            late = []
+
+            def on_send(sk, probe):
+                late.append(probe)
+                if len(late) == 256:
+                    # all at once, after irrelevant messages
+                    for _ in range(5):
+                        sk.receive(b'\x87\x00' + bytes(22), sk.router)
+                    for x in late:
+                        sk.reply(x)
+
+            results = self.probe(family, on_send, hop_limit=64, count=4,
+                                 timeout=0)
+            self.assert_all_answered(results)
+
+    def test_irrelevant_messages_do_not_prolong_receiving(self):
+        class Flood(list):
+            def __bool__(self):
+                return True
+
+            def pop(self, index):
+                return bytes(28), ('192.0.2.1', 0)
+
+        def on_send(sk, probe):
+            sk.queue = Flood()
+
+        start = time.monotonic()
+        self.probe(socket.AF_INET, on_send, timeout=0.1)
+        self.assertLess(time.monotonic() - start, 1)
 
     def test_transmission_error_stops_receiver(self):
         def on_send(sk, probe):
@@ -290,7 +459,6 @@ class ProbeTest(unittest.TestCase):
 class FakePingSocket:
     """A linux icmp datagram socket. route(ttl) returns the router or None."""
     MSG_ERRQUEUE = 0x2000
-    MSG_DONTWAIT = 0x40
 
     def __init__(self, family, route, send_errors=(), bind_error=None):
         self.family = family
@@ -305,6 +473,7 @@ class FakePingSocket:
         self.cond = threading.Condition()
         self.port = None
         self.closed = False
+        self.blocking = True
 
     @property
     def recverr(self):
@@ -315,6 +484,9 @@ class FakePingSocket:
 
     def setsockopt(self, level, option, value):
         self.options[level, option] = value
+
+    def setblocking(self, blocking):
+        self.blocking = blocking
 
     def bind(self, sockaddr):
         if self.bind_error:
@@ -342,8 +514,8 @@ class FakePingSocket:
             self.pending = False
             raise OSError(errno.EHOSTUNREACH, 'pending error')
 
-    def sendto(self, msg, flags, sockaddr):
-        assert flags == self.MSG_DONTWAIT
+    def sendto(self, msg, sockaddr):
+        assert not self.blocking
         if self.send_errors:
             raise self.send_errors.pop(0)
         hop_limit = self.options[(41, socket.IPV6_UNICAST_HOPS) if self.v6
@@ -372,7 +544,7 @@ class FakePingSocket:
         return msg, [option + (data,)], 0, sockaddr
 
     def recvmsg(self, size, ancsize, flags):
-        assert flags == self.MSG_ERRQUEUE | self.MSG_DONTWAIT
+        assert flags == self.MSG_ERRQUEUE and not self.blocking
         with self.cond:
             if not self.errors:
                 raise BlockingIOError(errno.EAGAIN, 'no error')
@@ -380,8 +552,8 @@ class FakePingSocket:
             self.pending = bool(self.errors)
             return message
 
-    def recvfrom(self, size, flags):
-        assert flags == self.MSG_DONTWAIT
+    def recvfrom(self, size):
+        assert not self.blocking
         with self.cond:
             self.raise_pending()
             if not self.replies:
@@ -403,9 +575,7 @@ class UnprivilegedTest(unittest.TestCase):
         with mock.patch.object(module.socket, 'socket', open_socket), \
                 mock.patch.object(module.select, 'poll', lambda: fake,
                                   create=True), \
-                mock.patch.object(module.sys, 'platform', platform), \
-                mock.patch.object(module.socket, 'MSG_DONTWAIT',
-                                  FakePingSocket.MSG_DONTWAIT, create=True):
+                mock.patch.object(module.sys, 'platform', platform):
             return tsubame.traceroute().probe(TARGETS[family], 4, 2, 0.3,
                                               **kwargs)
 
@@ -507,10 +677,10 @@ class UnprivilegedTest(unittest.TestCase):
     def test_send_buffer_is_always_full(self):
         fake = FakePingSocket(socket.AF_INET, lambda ttl: None)
 
-        def sendto(msg, flags, sockaddr, send=fake.sendto):
+        def sendto(msg, sockaddr, send=fake.sendto):
             if fake.options[0, socket.IP_TTL] > 1:
                 raise BlockingIOError(errno.EAGAIN, 'full')
-            send(msg, flags, sockaddr)
+            send(msg, sockaddr)
 
         fake.sendto = sendto
         start = time.monotonic()
@@ -612,6 +782,22 @@ class MainTest(unittest.TestCase):
         router = module.Response(ROUTERS[socket.AF_INET], 0.001, False)
         lines = self.main([[target, router], [target, target]])
         self.assertFalse([x for x in lines if x.startswith(' 2 ')])
+
+    def test_family_options(self):
+        for args, family in (((), socket.AF_UNSPEC), (('-4',), socket.AF_INET),
+                             (('-6',), socket.AF_INET6)):
+            with mock.patch.object(module, 'resolve', return_value=(
+                    socket.AF_INET, (TARGETS[socket.AF_INET], 0))) as resolve:
+                self.main([[None]], *args)
+            self.assertEqual(resolve.call_args[0][1], family)
+
+    def test_scope_id_is_kept(self):
+        with mock.patch.object(module, 'resolve', return_value=(
+                socket.AF_INET6, ('fe80::1', 0, 0, 7))), \
+                mock.patch.object(module.socket, 'if_indextoname',
+                                  {7: 'eth7'}.get):
+            self.main([[None]])
+        self.assertEqual(self.probe.call_args[0][0], 'fe80::1%eth7')
 
     def test_timeout_option(self):
         for args, timeout in (((), 1.0), (('-w', '2.5'), 2.5)):
