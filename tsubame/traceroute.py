@@ -6,6 +6,7 @@ __license__ = "BSD-3-Clause"
 __version__ = "0.8.2"
 
 import argparse
+import errno
 import select
 import struct
 import threading
@@ -106,6 +107,18 @@ def _pack_addr(family, addr):
     return socket.inet_pton(family, addr.split('%')[0])
 
 
+def _expand_receive_buffer(sk):
+    # the default size of linux is too small for the responses to 256 probes
+    # that are received at once
+    size = 1 << 18
+    try:
+        if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+    except OSError:
+        # works with the default size, too
+        pass
+
+
 class _RawSocket:
     """Requires super user privileges or CAP_NET_RAW."""
 
@@ -113,6 +126,7 @@ class _RawSocket:
         self.icmp = icmp
         self.ident = ident
         self.sk = socket.socket(icmp.family, socket.SOCK_RAW, icmp.proto)
+        _expand_receive_buffer(self.sk)
 
     def close(self):
         self.sk.close()
@@ -121,7 +135,10 @@ class _RawSocket:
         self.sk.setsockopt(*self.icmp.hop_limit_opt, hop_limit)
 
     def send(self, msg, sockaddr):
+        """Returns the time of transmission."""
+        timestamp = time.monotonic()
         self.sk.sendto(msg, sockaddr)
+        return timestamp
 
     def receive(self, timeout):
         """Returns a list of (addr, reached, dst_ip, echo_msg)."""
@@ -150,14 +167,19 @@ class _LinuxPingSocket:
     # struct sock_extended_err: errno, origin, type, code, pad, info, data
     EXTENDED_ERR = struct.Struct('=IBBBBII')
     ORIGINS = (2, 3)  # SO_EE_ORIGIN_ICMP, SO_EE_ORIGIN_ICMP6
-    # each received error can make one sendto() fail, and there are at most
-    # 256 probes. this is enough to tell them from a permanent error.
+    # each received error can make sendto() fail twice, when it is queued and
+    # when the error before it is dequeued, and there are at most 256 probes.
+    # this is enough to tell them from a permanent error.
     SEND_ATTEMPTS = 1024
+    # how long all the calls of send() can wait for the send buffer in total
+    SEND_WAIT = 0.5
 
     def __init__(self, icmp, ident):
         self.icmp = icmp
+        self.send_wait = self.SEND_WAIT
         self.sk = socket.socket(icmp.family, socket.SOCK_DGRAM, icmp.proto)
         try:
+            _expand_receive_buffer(self.sk)
             self.sk.setsockopt(*icmp.recverr_opt, 1)
             # otherwise sockets can share an identifier, and only one of them
             # receives the responses
@@ -178,14 +200,26 @@ class _LinuxPingSocket:
         self.sk.setsockopt(*self.icmp.hop_limit_opt, hop_limit)
 
     def send(self, msg, sockaddr):
-        for attempt in range(self.SEND_ATTEMPTS):
+        """Returns the time of transmission."""
+        attempts = 0
+        while True:
+            timestamp = time.monotonic()
             try:
-                self.sk.sendto(msg, sockaddr)
-                return
-            except OSError:
-                # nothing was sent. it may be the error of a previous probe,
-                # which the kernel reports only once.
-                if attempt == self.SEND_ATTEMPTS - 1:
+                self.sk.sendto(msg, socket.MSG_DONTWAIT, sockaddr)
+                return timestamp
+            except OSError as error:
+                if error.errno in (errno.EAGAIN, errno.ENOBUFS):
+                    # the send buffer or the queue of the interface is full
+                    if self.send_wait <= 0:
+                        # gives up this probe as if it was lost on the way,
+                        # in order not to lose the other results
+                        return timestamp
+                    time.sleep(0.001)
+                    self.send_wait -= time.monotonic() - timestamp
+                    continue
+                # nothing was sent. it may be the error of a previous probe.
+                attempts += 1
+                if attempts >= self.SEND_ATTEMPTS:
                     raise
 
     def receive(self, timeout):
@@ -286,9 +320,10 @@ class traceroute:
                 msg = sk.ident + record + self.__ECHO_MSG
                 csum = icmp.checksum(icmp.ECHO_REQUEST + msg)
                 msg = icmp.ECHO_REQUEST + csum + msg
+                # the receiver ignores the responses to unknown records
                 xmit_records[record] = time.monotonic()
                 # the port number must be 0 for raw ipv6 sockets on linux
-                sk.send(msg, sockaddr)
+                xmit_records[record] = sk.send(msg, sockaddr)
 
     def probe(self, host, hop_limit=8, count=1, timeout=1.0, ident=None,
               family=socket.AF_UNSPEC):
