@@ -485,16 +485,22 @@ class traceroute:
         stop = threading.Event()
         serial = next(self.__serial) & 0xff
         sk = _open_socket(icmp, ident, serial, timeout)
+
+        def receive() -> None:
+            try:
+                self.__recv_probe(sk,
+                                  host_ip,
+                                  count * hop_limit,
+                                  timeout,
+                                  xmit_records,
+                                  recv_records,
+                                  xmit_done,
+                                  stop)
+            finally:
+                stop.set()
+
+        recv_thread = threading.Thread(target=receive)
         try:
-            recv_thread = threading.Thread(target=self.__recv_probe,
-                                           args=(sk,
-                                                 host_ip,
-                                                 count * hop_limit,
-                                                 timeout,
-                                                 xmit_records,
-                                                 recv_records,
-                                                 xmit_done,
-                                                 stop))
             try:
                 recv_thread.start()
                 self.__xmit_probe(sk,
@@ -504,7 +510,9 @@ class traceroute:
                                   serial,
                                   xmit_records)
                 xmit_done.set()
-                recv_thread.join()
+                # join() of python 3.11 takes the running thread for a finished
+                # one if it is interrupted
+                stop.wait()
             finally:
                 # the thread is still running if an error occurred
                 stop.set()

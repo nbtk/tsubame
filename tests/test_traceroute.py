@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import pickle
+import signal
 import socket
 import struct
 import sys
@@ -187,7 +188,8 @@ class ProbeTest(unittest.TestCase):
     def test_route(self):
         def on_send(sk, probe):
             if sk.hop_limit < 3:
-                sk.exceed(sk.ip_header(sk.target) + probe)
+                # routers may return only 8 bytes of the probe
+                sk.exceed(sk.ip_header(sk.target) + probe[:8])
             else:
                 sk.reply(probe)
 
@@ -705,6 +707,18 @@ class ProbeTest(unittest.TestCase):
                     self.probe(family, lambda sk, probe: None)
                 self.assertLessEqual(threading.active_count(), before)
 
+    def test_interrupt_while_waiting(self):
+        self.addCleanup(signal.signal, signal.SIGINT,
+                        signal.signal(signal.SIGINT, signal.default_int_handler))
+        before = threading.active_count()
+        timer = threading.Timer(0.05, signal.pthread_kill, (
+            threading.main_thread().ident, signal.SIGINT))
+        timer.start()
+        with self.assertRaises(KeyboardInterrupt):
+            self.probe(socket.AF_INET, lambda sk, probe: None, timeout=5)
+        timer.join()
+        self.assertLessEqual(threading.active_count(), before)
+
     def test_late_response_within_timeout(self):
         # longer than the polling interval of the receiver
         def on_send(sk, probe):
@@ -895,6 +909,8 @@ class FakePingSocket:
 
     def recvmsg(self, size, ancsize, flags):
         assert flags == self.MSG_ERRQUEUE and not self.blocking
+        # the kernel truncates the control data if the buffer is too small
+        assert ancsize >= socket.CMSG_SPACE(44)
         with self.cond:
             if not self.errors:
                 raise BlockingIOError(errno.EAGAIN, 'no error')
