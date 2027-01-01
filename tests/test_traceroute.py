@@ -488,7 +488,10 @@ class ProbeTest(unittest.TestCase):
             probes.add(probe[6:8])
             sk.exceed(sk.ip_header(sk.target) + probe)
 
+        start = time.monotonic()
         results = self.probe(socket.AF_INET, on_send, hop_limit=64, count=4)
+        # does not wait after each probe
+        self.assertLess(time.monotonic() - start, 1.5)
         self.assertEqual(len(probes), 256)
         self.assertEqual([len(hop) for hop in results], [4] * 64)
         self.assert_all_answered(results)
@@ -1117,7 +1120,8 @@ class HelperTest(unittest.TestCase):
 
     def test_resolve(self):
         def info(family, addr):
-            return family, socket.SOCK_RAW, 0, '', (addr, 0)
+            scope = (0, 7) if family == socket.AF_INET6 else ()
+            return family, socket.SOCK_RAW, 0, '', (addr, 0, *scope)
 
         v4 = info(socket.AF_INET, '192.0.2.1')
         v6 = info(socket.AF_INET6, '2001:db8::1')
