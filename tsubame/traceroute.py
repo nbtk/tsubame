@@ -227,12 +227,23 @@ class _Socket:
                     raise
 
     def receive(self, timeout: int | float) -> list[_Message] | None:
-        """Returns None if there was nothing to read."""
-        poll = select.poll()
-        poll.register(self.sk, select.POLLIN)
-        return self._read() if poll.poll(timeout * 1000) else None
+        """Waits and returns None if there was nothing to read."""
+        try:
+            return self._read()
+        except BlockingIOError:
+            # not before reading, because each system call can hand over the
+            # interpreter to another thread for a long time
+            if timeout > 0:
+                poll = select.poll()
+                poll.register(self.sk, select.POLLIN)
+                poll.poll(timeout * 1000)
+            return None
+        except OSError:
+            # the error of a previous probe
+            return []
 
     def _read(self) -> list[_Message]:
+        """Raises BlockingIOError if there is nothing to read."""
         raise NotImplementedError
 
 
@@ -247,10 +258,7 @@ class _RawSocket(_Socket):
             _attach_filter(self.sk, icmp, ident, serial)
 
     def _read(self) -> list[_Message]:
-        try:
-            msg, sockaddr = self.sk.recvfrom(4096)
-        except OSError:
-            return []
+        msg, sockaddr = self.sk.recvfrom(4096)
         addr = sockaddr[0]
         icmp_msg = self.icmp.strip_header(msg)
         icmp_type_code = icmp_msg[0:2]
@@ -293,14 +301,13 @@ class _LinuxPingSocket(_Socket):
             raise
 
     def _read(self) -> list[_Message]:
-        return self.__receive_error() + self.__receive_reply()
+        try:
+            return self.__receive_error()
+        except BlockingIOError:
+            return self.__receive_reply()
 
     def __receive_error(self) -> list[_Message]:
-        try:
-            msg, ancdata, _, sockaddr = self.sk.recvmsg(
-                4096, 512, self.MSG_ERRQUEUE)
-        except OSError:
-            return []
+        msg, ancdata, _, sockaddr = self.sk.recvmsg(4096, 512, self.MSG_ERRQUEUE)
         for level, option, data in ancdata:
             if (level, option) != self.icmp.recverr_opt:
                 continue
@@ -319,11 +326,7 @@ class _LinuxPingSocket(_Socket):
         return []
 
     def __receive_reply(self) -> list[_Message]:
-        try:
-            msg, sockaddr = self.sk.recvfrom(4096)
-        except OSError:
-            # no message, or the error of a previous probe
-            return []
+        msg, sockaddr = self.sk.recvfrom(4096)
         if msg[0:2] != self.icmp.ECHO_REPLY:
             return []
         return [(sockaddr[0], None,
@@ -451,7 +454,7 @@ class traceroute:
                 if late_reads > 4096:
                     break
             # poll() does not accept a very long time
-            is_new = self.__receive(sk, host_ip, min(max(wait, 0), 3600),
+            is_new = self.__receive(sk, host_ip, min(wait, 3600),
                                     xmit_records, recv_records)
             if is_new:
                 last = time.monotonic()

@@ -695,6 +695,7 @@ class ProbeTest(unittest.TestCase):
 
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(
             signal.SIGALRM, signal.default_int_handler))
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
         sockets = []
         with self.assertRaises(KeyboardInterrupt):
             self.probe(socket.AF_INET, on_send, timeout=5)
@@ -721,6 +722,11 @@ class ProbeTest(unittest.TestCase):
             with self.subTest(family=family):
                 results = self.probe(family, on_send)
                 self.assertLess(results[0][0][1], 0.4)
+
+    def test_waiting_responses_are_read_without_poll(self):
+        with mock.patch.object(FakeSocket, 'poll', side_effect=AssertionError):
+            self.assert_all_answered(self.probe(
+                socket.AF_INET, lambda sk, probe: sk.reply(probe)))
 
     def test_very_long_timeout(self):
         def on_send(sk, probe):
@@ -1042,6 +1048,23 @@ class UnprivilegedTest(unittest.TestCase):
 
                 fake.sendto = sendto
                 self.assert_all_answered(self.probe(family, fake))
+
+    def test_waiting_does_not_spin(self):
+        fake = FakePingSocket(socket.AF_INET, lambda ttl: None)
+        fake.sendto = lambda msg, sockaddr: None
+        with mock.patch.object(fake, 'recvfrom', wraps=fake.recvfrom) as recvfrom:
+            self.assertEqual(self.probe(socket.AF_INET, fake), [[None] * 2] * 4)
+        self.assertLess(recvfrom.call_count, 50)
+
+    def test_error_is_reported_after_its_message_was_read(self):
+        fake = FakePingSocket(socket.AF_INET, lambda ttl: None)
+
+        def sendto(*args, send=fake.sendto):
+            send(*args)
+            fake.pending = True
+
+        fake.sendto = sendto
+        self.assert_all_answered(self.probe(socket.AF_INET, fake))
 
     def test_permanent_send_error(self):
         fake = FakePingSocket(socket.AF_INET, lambda ttl: None,
