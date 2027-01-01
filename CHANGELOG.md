@@ -9,6 +9,7 @@
 ### Fixed
 
 - `probe()` raises `TypeError` if `host` is not a `str`.
+- With `timeout=0`, responses that had already arrived could be lost if other threads were busy.
 - The command printed a traceback when it was interrupted with Ctrl-C.
 - `probe()` lost results when `timeout` was an integer too large to convert to a float. It raises `ValueError` now.
 - Responses could be lost on macOS when several calls of `probe()` ran in parallel, because the receive buffer was too small. Many parallel calls can still lose them.

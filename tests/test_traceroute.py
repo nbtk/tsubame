@@ -651,6 +651,16 @@ class ProbeTest(unittest.TestCase):
                                      timeout=0)
                 self.assert_all_answered(results)
 
+    def test_zero_timeout_with_slow_reading(self):
+        def slow(sk, size, recvfrom=FakeSocket.recvfrom):
+            time.sleep(0.001)
+            return recvfrom(sk, size)
+
+        with mock.patch.object(FakeSocket, 'recvfrom', slow):
+            self.assert_all_answered(self.probe(
+                socket.AF_INET, lambda sk, probe: sk.reply(probe),
+                hop_limit=64, count=4, timeout=0))
+
     def test_irrelevant_messages_do_not_prolong_receiving(self):
         class Flood(list):
             def __bool__(self):

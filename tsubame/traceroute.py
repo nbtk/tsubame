@@ -427,14 +427,13 @@ class traceroute:
                 last = max(last, *xmit_records.values())
                 now = time.monotonic()
                 wait = last + timeout - now
-                if wait > 0:
-                    drain_until = None
-                elif drain_until is None:
-                    # timed out, but reads what has already been received
-                    drain_until = now + self.__POLL_INTERVAL
-                elif now > drain_until:
-                    # irrelevant messages keep arriving
-                    break
+                if wait <= 0:
+                    if drain_until is None:
+                        # timed out, but reads what has already been received
+                        drain_until = now + self.__POLL_INTERVAL
+                    elif now > drain_until:
+                        # irrelevant messages keep arriving
+                        break
             responses = sk.receive(min(max(wait, 0), self.__POLL_INTERVAL))
             if responses is None:
                 if wait <= 0:
@@ -455,6 +454,7 @@ class traceroute:
                                         reached,
                                         unreachable)
                 last = recv_timestamp
+                drain_until = None
 
     def __xmit_probe(self, sk: _Socket, icmp: _ICMP, sockaddr: _Sockaddr,
                      count: int, hop_limit: int, serial: int,
