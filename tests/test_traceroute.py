@@ -15,6 +15,7 @@ import struct
 import sys
 import threading
 import time
+import types
 import unittest
 import weakref
 from unittest import mock
@@ -99,6 +100,14 @@ class FakeSocket:
                 x = k
             elif code == 0x74:  # rsh #k
                 a >>= k
+            elif code == 0x64:  # lsh #k
+                a <<= k
+            elif code == 0x54:  # and #k
+                a &= k
+            elif code == 0x0c:  # add x
+                a += x
+            elif code == 0x07:  # tax
+                x = a
             elif code == 0x15:  # jeq #k, jt, jf
                 pc += jt if a == k else jf
             elif code == 0x05:  # ja k
@@ -222,6 +231,38 @@ class ProbeTest(unittest.TestCase):
             with self.subTest(platform=platform):
                 self.assert_all_answered(self.probe(
                     socket.AF_INET, on_send, platform=platform))
+
+    def test_ip_options_of_probes(self):
+        # the kernel can add them
+        def on_send(sk, probe):
+            sk.ip_options = bytes(8)
+            header = b'\x46' + sk.ip_header(sk.target)[1:] + bytes(4)
+            other = bytearray(probe)
+            other[6] ^= 1
+            sk.exceed(header + other)
+            self.assertEqual(len(sk.queue), 0 if sk.filter else 1)
+            sk.exceed(header + probe[:8])
+
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform=platform):
+                self.assert_all_answered(self.probe(
+                    socket.AF_INET, on_send, platform=platform))
+
+    def test_without_poll(self):
+        # such as with eventlet
+        def on_send(sk, probe):
+            threading.Timer(0.05, sk.reply, (probe,)).start()
+
+        def wait(rlist, wlist, xlist, timeout):
+            self.assertEqual((rlist, wlist, xlist), ([sk], [], []))
+            sk.poll(timeout * 1000)
+
+        sk = FakeSocket(on_send, socket.AF_INET)
+        with mock.patch.object(module.socket, 'socket', lambda *args: sk), \
+                mock.patch.object(module, 'select',
+                                  types.SimpleNamespace(select=wait)):
+            self.assert_all_answered(
+                tsubame.traceroute().probe(TARGETS[socket.AF_INET]))
 
     def test_receive_buffer_is_expanded(self):
         options = {}

@@ -44,9 +44,12 @@ class _ICMPv4:
     recverr_opt = (socket.IPPROTO_IP, 11)  # IP_RECVERR on linux
     # where the address is in struct sockaddr_in
     sockaddr_addr = slice(4, 8)
-    header_size = 20  # of the probe packets, which have no ip options
     # bpf: x = the size of the ip header
     filter_load_offset = (0xb1, 0, 0, 0)
+    # bpf: x += the size of the ip header of the original message
+    filter_add_original = (
+        (0x50, 0, 0, 8), (0x54, 0, 0, 0xf), (0x64, 0, 0, 2),  # a = the size
+        (0x0c, 0, 0, 0), (0x07, 0, 0, 0))  # a += x, x = a
 
     ECHO_REPLY = b'\x00\x00'
     ECHO_REQUEST = b'\x08\x00'
@@ -90,9 +93,10 @@ class _ICMPv6:
     recverr_opt = (socket.IPPROTO_IPV6, 25)  # IPV6_RECVERR on linux
     # where the address is in struct sockaddr_in6
     sockaddr_addr = slice(8, 24)
-    header_size = 40
     # bpf: x = 0
     filter_load_offset = (0x01, 0, 0, 0)
+    # bpf: x = 40, the size of the ip header without extension headers
+    filter_add_original = ((0x01, 0, 0, 40),)
 
     ECHO_REPLY = b'\x81\x00'
     ECHO_REQUEST = b'\x80\x00'
@@ -170,9 +174,11 @@ def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
     program = (
         icmp.filter_load_offset,  # x = the offset of the icmp message
         (0x50, 0, 0, 0),  # a = the icmp type, 1 byte at x
-        (0x15, 2, 0, icmp.ECHO_REPLY[0]),  # skips 2 if a is an echo reply
+        # skips the next ones up to the jump if a is an echo reply
+        (0x15, len(icmp.filter_add_original) + 2, 0, icmp.ECHO_REPLY[0]),
+        *icmp.filter_add_original,
         # a = the identifier and the sequence number of the original message
-        (0x40, 0, 0, 8 + icmp.header_size + 4),
+        (0x40, 0, 0, 8 + 4),
         (0x05, 0, 0, 1),  # skips 1
         (0x40, 0, 0, 4),  # a = the ones of the echo reply
         (0x74, 0, 0, 8),  # a >>= 8, which removes the ttl and the probe number
@@ -234,9 +240,13 @@ class _Socket:
             # not before reading, because each system call can hand over the
             # interpreter to another thread for a long time
             if timeout > 0:
-                poll = select.poll()
-                poll.register(self.sk, select.POLLIN)
-                poll.poll(timeout * 1000)
+                if hasattr(select, 'poll'):
+                    poll = select.poll()
+                    poll.register(self.sk, select.POLLIN)
+                    poll.poll(timeout * 1000)
+                else:
+                    # eventlet removes poll()
+                    select.select([self.sk], [], [], timeout)
             return None
         except OSError:
             # the error of a previous probe
