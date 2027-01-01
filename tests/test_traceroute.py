@@ -279,6 +279,28 @@ class ProbeTest(unittest.TestCase):
         self.assertGreaterEqual(
             options[socket.SOL_SOCKET, socket.SO_RCVBUF], 1 << 19)
 
+    def test_receive_buffer_is_limited(self):
+        # macos raises an error if the size is larger than kern.ipc.maxsockbuf
+        setsockopt = FakeSocket.setsockopt
+
+        def limited(sk, level, option, value):
+            if (level, option) == (socket.SOL_SOCKET, socket.SO_RCVBUF):
+                if value > limit:
+                    raise OSError(errno.ENOBUFS, 'too large')
+                sizes.append(value)
+            else:
+                setsockopt(sk, level, option, value)
+
+        for limit, expected in ((300000, [1 << 18]), (8192, [])):
+            sizes = []
+            with self.subTest(limit=limit), \
+                    mock.patch.object(FakeSocket, 'getsockopt',
+                                      lambda *args: 8192), \
+                    mock.patch.object(FakeSocket, 'setsockopt', limited):
+                self.assert_all_answered(self.probe(
+                    socket.AF_INET, lambda sk, probe: sk.reply(probe)))
+                self.assertEqual(sizes, expected)
+
     def test_clock_adjustment(self):
         clock = itertools.count(10 ** 9, -3600)
         with mock.patch.object(module.time, 'time', lambda: next(clock)):

@@ -159,9 +159,14 @@ class Response(tuple[str, float, bool]):
 
 def _expand_receive_buffer(sk: socket.socket) -> None:
     # the default size is too small for the responses to 256 probes
-    size = 1 << 19
-    if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
-        sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+    for size in (1 << 19, 1 << 18):
+        try:
+            if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
+                sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+            return
+        except OSError:
+            # larger than the limit of the system
+            pass
 
 
 def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
