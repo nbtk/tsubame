@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- `probe()` raises `TypeError` if `host` is not a `str`.
+- `probe()` raises `TypeError` if `host` is not a `str`. `bytes` was accepted before.
 - With `timeout=0`, responses that had already arrived could be lost if other threads were busy.
 - `probe()` could hang or leave a thread running when it was interrupted with Ctrl-C. It no longer uses a thread.
 - The command printed a traceback when it was interrupted with Ctrl-C.
