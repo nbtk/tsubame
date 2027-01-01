@@ -1,1 +1,6 @@
-from .traceroute import traceroute
+from .traceroute import Response, traceroute
+
+__all__ = [
+    'Response',
+    'traceroute',
+]

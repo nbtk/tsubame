@@ -22,8 +22,10 @@ setuptools.setup(
         'Development Status :: 3 - Alpha',
         'Programming Language :: Python :: 3',
         'License :: OSI Approved :: BSD License',
+        'Typing :: Typed',
     ],
     packages=setuptools.find_packages(),
+    package_data={'tsubame': ['py.typed']},
     install_requires=[],
     python_requires='>=3.11',
     entry_points={

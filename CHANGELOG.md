@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Type hints. `Response`, the type of each result, can be imported from `tsubame`.
+
+### Fixed
+
+- `probe()` lost results when `timeout` was an integer too large to convert to a float. It raises `ValueError` now.
+- An ICMP error message about a packet other than an echo request, such as a UDP packet, could be recorded as the response to a probe packet with raw sockets.
+- With raw sockets on Linux, responses could be lost or have too long delays when many calls of `probe()` ran in parallel.
+- The command could probe an IPv4 address over IPv6 on macOS in a network with NAT64, even with the `-4` option.
+- The command failed on Linux when an IPv6 address other than a link-local one had a scope id.
+- Some IPv6 addresses that start with `::ffff:` but are not IPv4-mapped, such as those in `::ffff:0:0:0/96`, were rejected as if they were.
+
 ## 0.9.1
 
 ### Incompatible changes

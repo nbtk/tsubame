@@ -46,6 +46,16 @@ jobs:
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install --no-deps dist/*.whl
           cd /tmp && /tmp/venv/bin/tsubame -h
+      # the tests use fake sockets, so only these steps check it with a real kernel
+      - name: Trace the loopback addresses with raw sockets
+        run: |
+          sudo /tmp/venv/bin/tsubame 127.0.0.1 | grep '^ 1  127\.0\.0\.1  .* ms$'
+          sudo /tmp/venv/bin/tsubame ::1 | grep '^ 1  ::1  .* ms$'
+      - name: Trace the loopback addresses without privileges
+        run: |
+          sudo sysctl -w net.ipv4.ping_group_range='0 2147483647'
+          /tmp/venv/bin/tsubame 127.0.0.1 | grep '^ 1  127\.0\.0\.1  .* ms$'
+          /tmp/venv/bin/tsubame ::1 | grep '^ 1  ::1  .* ms$'
       - name: Check that the tag matches the version
         if: github.event_name == 'release'
         env:
@@ -56,6 +66,38 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+
+  types:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - run: python -m pip install mypy 'pyright[nodejs]' .
+      - name: Check the package
+        run: |
+          mypy --strict tsubame/
+          pyright
+      - name: Copy the caller checks out of the checkout
+        run: |
+          mkdir "$RUNNER_TEMP/caller"
+          cp tests/typing/*.py "$RUNNER_TEMP/caller/"
+          echo '{"typeCheckingMode": "strict"}' > "$RUNNER_TEMP/caller/pyrightconfig.json"
+      - name: Check a caller of the installed package
+        working-directory: ${{ runner.temp }}/caller
+        run: |
+          mypy --strict consumer.py
+          pyright consumer.py
+      - name: Check that wrong calls are reported
+        working-directory: ${{ runner.temp }}/caller
+        run: |
+          mypy --strict consumer_mistakes.py > out.txt || true
+          cat out.txt
+          grep -q 'Found 6 errors' out.txt
 
   publish:
     if: github.event_name == 'release'

@@ -6,11 +6,18 @@ This is a traceroute module written in Python. The module sends speculative prob
 
 # Installation
 
-Python 3.11 or later is required.
+Python 3.11 or later is required. With an older version, `pip` installs an old release that lacks many of the features described here. If `python3 --version` shows an older version, use the command of a newer one, such as `python3.13`, instead of `python3` below.
 
 ```
-$ sudo pip install tsubame
+$ sudo python3 -m venv /opt/tsubame
+$ sudo /opt/tsubame/bin/pip install tsubame
+$ sudo mkdir -p /usr/local/bin
+$ sudo ln -s /opt/tsubame/bin/tsubame /usr/local/bin/tsubame
 ```
+
+A virtual environment is used because many distributions do not allow `pip` to install packages for the system Python interpreter. Debian and Ubuntu need the `python3-venv` package to create it. If `sudo` does not find the `tsubame` command, as on RHEL, run `sudo /opt/tsubame/bin/tsubame` instead.
+
+To use the module in your program, run `pip install tsubame` in the virtual environment of the program instead.
 
 # Usage
 ## Permission
@@ -18,7 +25,7 @@ You need to have super user privileges or set CAP_NET_RAW capability to the Pyth
 
 On Linux, neither is needed if the `net.ipv4.ping_group_range` sysctl parameter includes one of your groups, which many distributions allow by default. It applies to both IPv4 and IPv6. Without privileges, `tsubame` uses ICMP datagram sockets instead of raw sockets automatically.
 
-## Programing Interface
+## Programming Interface
 ```python
 import socket
 from tsubame import traceroute
@@ -48,7 +55,9 @@ Seconds to wait for the next response. It must be a finite number of 0 or more. 
 
 ### ident
 
-Identifier for parallel execution. The size must be 2 bytes. By default, the PID will be set. Calls of `probe()` in the same process can share a value, because they are also distinguished by the sequence numbers, unless `probe()` is called more than 256 times while responses to the first of them can still arrive. A unique value must be set for each process. When running without privileges on Linux, the kernel chooses an unused value by default or if `b'\x00\x00'` is given, and an error is raised if the given value is used by another ICMP datagram socket. Therefore, parallel calls cannot share a given value there, even in the same process. Raw sockets that use the same value are not detected.
+Identifier for parallel execution. The size must be 2 bytes. By default, the lower 16 bits of the PID will be set. Calls of `probe()` in the same process can share a value, because they are also distinguished by the sequence numbers, unless `probe()` is called more than 256 times while responses to the first of them can still arrive. A unique value must be set for each process. When running without privileges on Linux, the kernel chooses an unused value by default or if `b'\x00\x00'` is given, and an error is raised if the given value is used by another ICMP datagram socket. Therefore, parallel calls cannot share a given value there, even in the same process. Raw sockets that use the same value are not detected.
+
+On systems other than Linux, every raw socket receives the responses to all the parallel calls, so some of them can be lost, or `delay_sec` can be too long, when many calls run at once. On any system, `delay_sec` includes the time for which the receiving thread waits for the other threads of the process.
 
 ### family
 
@@ -65,6 +74,8 @@ Address family. `socket.AF_INET` for IPv4 or `socket.AF_INET6` for IPv6. By defa
    [ first_probe, second_probe, ..., nth_probe ], # hop n
 ]
 ```
+
+The list always has `hop_limit` hops. It includes the hops after the target, and the target usually answers those probes, too. The first hop that has an item whose `is_target` is `True` is the distance to the target.
 
 ###  Each result item
 
@@ -93,7 +104,7 @@ The item also has the `unreachable` attribute. It is `None`, or one of the follo
 
 `is_target` is `True` if the target itself sent the message.
 
-The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON. Refer to the attribute to distinguish the reasons.
+Its type is `tsubame.Response`, and `probe()` returns `list[list[Response | None]]`. The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON. Refer to the attribute to distinguish the reasons.
 
 else
 ```
@@ -103,19 +114,19 @@ None
 # Example
 
 ## Simple traceroute command
-You can use as a traceroute command as follows.
+You can use it as a traceroute command as follows.
 ```
 $ sudo tsubame example.com
 traceroute to example.com (93.184.216.34), 32 hops max
-1  192.168.1.1  1.146 ms  1.374 ms  1.616 ms
-2  * * *
-3  * * *
-4  * * *
-5  * * *
-6  111.87.3.234  118.376 ms  118.503 ms  119.928 ms
-7  62.115.180.213  123.618 ms  123.894 ms  125.392 ms
-8  62.115.155.89  120.319 ms  121.756 ms  122.066 ms
-9  152.195.85.133  121.776 ms  123.551 ms  123.544 ms
+ 1  192.168.1.1  1.146 ms  1.374 ms  1.616 ms
+ 2  * * *
+ 3  * * *
+ 4  * * *
+ 5  * * *
+ 6  111.87.3.234  118.376 ms  118.503 ms  119.928 ms
+ 7  62.115.180.213  123.618 ms  123.894 ms  125.392 ms
+ 8  62.115.155.89  120.319 ms  121.756 ms  122.066 ms
+ 9  152.195.85.133  121.776 ms  123.551 ms  123.544 ms
 10  93.184.216.34  127.130 ms  127.199 ms  129.053 ms
 ```
 
