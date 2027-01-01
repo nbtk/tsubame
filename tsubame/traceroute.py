@@ -12,7 +12,6 @@ import itertools
 import math
 import select
 import struct
-import threading
 import socket
 import os
 import sys
@@ -201,16 +200,11 @@ def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
 
 class _Socket:
     SEND_ATTEMPTS = 1
-    # seconds that all the calls of send() can wait in total, unless the
-    # timeout is longer
-    SEND_WAIT = 0.5
 
     ident: bytes | bytearray
 
-    def __init__(self, icmp: _ICMP, socket_type: socket.SocketKind,
-                 timeout: int | float) -> None:
+    def __init__(self, icmp: _ICMP, socket_type: socket.SocketKind) -> None:
         self.icmp = icmp
-        self.send_wait = max(self.SEND_WAIT, timeout)
         self.sk = socket.socket(icmp.family, socket_type, icmp.proto)
         _expand_receive_buffer(self.sk)
         self.sk.setblocking(False)
@@ -221,24 +215,17 @@ class _Socket:
     def set_hop_limit(self, hop_limit: int) -> None:
         self.sk.setsockopt(*self.icmp.hop_limit_opt, hop_limit)
 
-    def send(self, msg: bytes, sockaddr: _Sockaddr) -> float:
-        """Returns the time of transmission."""
+    def send(self, msg: bytes, sockaddr: _Sockaddr) -> bool:
+        """Returns False if the send buffer or the queue of the interface is full."""
         attempts = 0
         while True:
-            timestamp = time.monotonic()
             try:
                 self.sk.sendto(msg, sockaddr)
-                return timestamp
+                return True
             except OSError as error:
                 if (isinstance(error, BlockingIOError) or
                         error.errno == errno.ENOBUFS):
-                    # the send buffer or the queue of the interface is full
-                    if self.send_wait <= 0:
-                        # gives up this probe, but keeps the other results
-                        return timestamp
-                    time.sleep(0.001)
-                    self.send_wait -= time.monotonic() - timestamp
-                    continue
+                    return False
                 attempts += 1
                 if attempts >= self.SEND_ATTEMPTS:
                     raise
@@ -257,9 +244,9 @@ class _Socket:
 class _RawSocket(_Socket):
     """Requires super user privileges or CAP_NET_RAW."""
 
-    def __init__(self, icmp: _ICMP, ident: bytes | bytearray, serial: int,
-                 timeout: int | float) -> None:
-        super().__init__(icmp, socket.SOCK_RAW, timeout)
+    def __init__(self, icmp: _ICMP, ident: bytes | bytearray,
+                 serial: int) -> None:
+        super().__init__(icmp, socket.SOCK_RAW)
         self.ident = ident
         if sys.platform.startswith('linux'):
             _attach_filter(self.sk, icmp, ident, serial)
@@ -297,9 +284,8 @@ class _LinuxPingSocket(_Socket):
     # when the error before it is dequeued. 256 probes cannot reach this number.
     SEND_ATTEMPTS = 1024
 
-    def __init__(self, icmp: _ICMP, ident: bytes | bytearray | None,
-                 timeout: int | float) -> None:
-        super().__init__(icmp, socket.SOCK_DGRAM, timeout)
+    def __init__(self, icmp: _ICMP, ident: bytes | bytearray | None) -> None:
+        super().__init__(icmp, socket.SOCK_DGRAM)
         try:
             self.sk.setsockopt(*icmp.recverr_opt, 1)
             # otherwise sockets can share an identifier, and only one of them
@@ -349,18 +335,18 @@ class _LinuxPingSocket(_Socket):
                  socket.inet_pton(self.icmp.family, sockaddr[0]), msg)]
 
 
-def _open_socket(icmp: _ICMP, ident: bytes | bytearray | None, serial: int,
-                 timeout: int | float) -> _Socket:
+def _open_socket(icmp: _ICMP, ident: bytes | bytearray | None,
+                 serial: int) -> _Socket:
     default_ident = (os.getpid() & 0xffff).to_bytes(2, 'big')
     try:
         return _RawSocket(icmp, default_ident if ident is None else ident,
-                          serial, timeout)
+                          serial)
     except PermissionError as error:
         if not sys.platform.startswith('linux'):
             raise
         raw_error = error
     try:
-        return _LinuxPingSocket(icmp, ident, timeout)
+        return _LinuxPingSocket(icmp, ident)
     except PermissionError:
         raise raw_error
 
@@ -401,60 +387,40 @@ def _check_arguments(host: object, hop_limit: object, count: object,
 
 
 class traceroute:
-    __POLL_INTERVAL = 0.1
-
     __ECHO_MSG = b'underway on nuclear power'
 
     # the upper byte of the sequence numbers. it tells the responses to each
     # call of probe() in the same process, which has the same identifier.
     __serial = itertools.count(os.urandom(1)[0])
 
-    def __recv_probe(self, sk: _Socket, host_ip: bytes, total: int,
-                     timeout: int | float, xmit_records: dict[bytes, float],
-                     recv_records: dict[bytes, tuple[float, str, bool, str | None]],
-                     xmit_done: threading.Event, stop: threading.Event) -> None:
-        # only the first response to each probe counts and extends the timeout
-        last = time.monotonic()
-        # 0 would end the loop before the transmission is done
-        wait = max(timeout, 0.001)
-        drain_until = None
-        while len(recv_records) < total and not stop.is_set():
-            if xmit_done.is_set():
-                last = max(last, *xmit_records.values())
-                now = time.monotonic()
-                wait = last + timeout - now
-                if wait <= 0:
-                    if drain_until is None:
-                        # timed out, but reads what has already been received
-                        drain_until = now + self.__POLL_INTERVAL
-                    elif now > drain_until:
-                        # irrelevant messages keep arriving
-                        break
-            responses = sk.receive(min(max(wait, 0), self.__POLL_INTERVAL))
-            if responses is None:
-                if wait <= 0:
-                    break
+    def __receive(self, sk: _Socket, host_ip: bytes, wait: int | float,
+                  xmit_records: dict[bytes, float],
+                  recv_records: dict[bytes, Response]) -> bool | None:
+        """Returns whether a new response was read, or None if there was nothing."""
+        messages = sk.receive(wait)
+        if messages is None:
+            return None
+        recv_timestamp = time.monotonic()
+        is_new = False
+        for addr, unreachable, org_dst_ip, icmp_msg in messages:
+            record = icmp_msg[6:8]
+            if (org_dst_ip != host_ip or icmp_msg[4:6] != sk.ident or
+                    record not in xmit_records or record in recv_records):
                 continue
-            recv_timestamp = time.monotonic()
-            for addr, unreachable, org_dst_ip, icmp_msg in responses:
-                if org_dst_ip != host_ip:
-                    continue
-                if icmp_msg[4:6] != sk.ident:
-                    continue
-                record = icmp_msg[6:8]
-                if record not in xmit_records or record in recv_records:
-                    continue
-                reached = socket.inet_pton(sk.icmp.family, addr) == host_ip
-                recv_records[record] = (recv_timestamp,
-                                        addr,
-                                        reached,
-                                        unreachable)
-                last = recv_timestamp
-                drain_until = None
+            recv_records[record] = Response(
+                addr,
+                recv_timestamp - xmit_records[record],
+                socket.inet_pton(sk.icmp.family, addr) == host_ip,
+                unreachable)
+            is_new = True
+        return is_new
 
-    def __xmit_probe(self, sk: _Socket, sockaddr: _Sockaddr, count: int,
-                     hop_limit: int, serial: int,
-                     xmit_records: dict[bytes, float]) -> None:
+    def __xmit_probes(self, sk: _Socket, sockaddr: _Sockaddr, host_ip: bytes,
+                      hop_limit: int, count: int, serial: int,
+                      timeout: int | float, xmit_records: dict[bytes, float],
+                      recv_records: dict[bytes, Response]) -> None:
+        # seconds to wait in total while the send buffer is full
+        send_wait = max(0.5, timeout)
         for ttl in range(1, hop_limit + 1):
             sk.set_hop_limit(ttl)
             for seq in range(count):
@@ -463,9 +429,41 @@ class traceroute:
                 msg = sk.ident + record + self.__ECHO_MSG
                 csum = sk.icmp.checksum(sk.icmp.ECHO_REQUEST + msg)
                 msg = sk.icmp.ECHO_REQUEST + csum + msg
-                # the receiver ignores the responses to unknown records
-                xmit_records[record] = time.monotonic()
-                xmit_records[record] = sk.send(msg, sockaddr)
+                while True:
+                    timestamp = time.monotonic()
+                    # gives up this probe in the end, but keeps the other results
+                    if sk.send(msg, sockaddr) or send_wait <= 0:
+                        break
+                    self.__receive(sk, host_ip, 0.001, xmit_records, recv_records)
+                    send_wait -= time.monotonic() - timestamp
+                xmit_records[record] = timestamp
+                # limited, because irrelevant messages can keep arriving
+                for _ in range(100):
+                    if self.__receive(sk, host_ip, 0, xmit_records,
+                                      recv_records) is None:
+                        break
+
+    def __recv_responses(self, sk: _Socket, host_ip: bytes,
+                         timeout: int | float, xmit_records: dict[bytes, float],
+                         recv_records: dict[bytes, Response]) -> None:
+        last = time.monotonic()
+        late_reads = 0
+        while len(recv_records) < len(xmit_records):
+            wait = last + timeout - time.monotonic()
+            if wait <= 0:
+                # timed out, but reads what has already been received. limited,
+                # because irrelevant messages can keep arriving
+                late_reads += 1
+                if late_reads > 4096:
+                    break
+            # poll() does not accept a very long time
+            is_new = self.__receive(sk, host_ip, min(max(wait, 0), 3600),
+                                    xmit_records, recv_records)
+            if is_new:
+                last = time.monotonic()
+                late_reads = 0
+            elif is_new is None and wait <= 0:
+                break
 
     def probe(self,
               host: str,
@@ -480,64 +478,18 @@ class traceroute:
         icmp = _ICMPv6 if family == socket.AF_INET6 else _ICMPv4
         host_ip = socket.inet_pton(family, sockaddr[0])
         xmit_records: dict[bytes, float] = {}  # in order of transmission
-        recv_records: dict[bytes, tuple[float, str, bool, str | None]] = {}
-        xmit_done = threading.Event()
-        stop = threading.Event()
+        recv_records: dict[bytes, Response] = {}
         serial = next(self.__serial) & 0xff
-        sk = _open_socket(icmp, ident, serial, timeout)
-
-        def receive() -> None:
-            try:
-                self.__recv_probe(sk,
-                                  host_ip,
-                                  count * hop_limit,
-                                  timeout,
-                                  xmit_records,
-                                  recv_records,
-                                  xmit_done,
-                                  stop)
-            finally:
-                stop.set()
-
-        recv_thread = threading.Thread(target=receive)
+        sk = _open_socket(icmp, ident, serial)
         try:
-            try:
-                recv_thread.start()
-                self.__xmit_probe(sk,
-                                  sockaddr,
-                                  count,
-                                  hop_limit,
-                                  serial,
-                                  xmit_records)
-                xmit_done.set()
-                # join() of python 3.11 takes the running thread for a finished
-                # one if it is interrupted
-                stop.wait()
-            finally:
-                # the thread is still running if an error occurred
-                stop.set()
-                if recv_thread.is_alive():
-                    recv_thread.join()
+            self.__xmit_probes(sk, sockaddr, host_ip, hop_limit, count, serial,
+                               timeout, xmit_records, recv_records)
+            self.__recv_responses(sk, host_ip, timeout, xmit_records,
+                                  recv_records)
         finally:
             sk.close()
-        results: list[list[Response | None]] = [[] for _ in range(hop_limit)]
-        for record, xmit_timestamp in xmit_records.items():
-            ttl = (record[1] >> 2) + 1
-            try:
-                recv_timestamp, addr, reached, unreachable = recv_records[record]
-            except KeyError:
-                results[ttl - 1].append(None)
-                continue
-            delay = recv_timestamp - xmit_timestamp
-            if delay < 0:
-                # not a response to the probe, which was not xmited yet
-                results[ttl - 1].append(None)
-                continue
-            results[ttl - 1].append(Response(addr,
-                                             delay,
-                                             reached,
-                                             unreachable))
-        return results
+        responses = [recv_records.get(record) for record in xmit_records]
+        return [responses[i:i + count] for i in range(0, len(responses), count)]
 
 
 def _last_hop_to_print(results: list[list[Response | None]]) -> int:
