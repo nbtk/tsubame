@@ -2,7 +2,7 @@
 
 # Overview
 
-This is a traceroute module written in Python. The module sends speculative probe packets and gets the results immediately. ICMP echo requests over IPv4 and IPv6 are supported as probe packets. It runs on Linux and macOS.
+This is a traceroute module written in Python. The module sends the probe packets for all hops at once instead of hop by hop, so the results are available quickly. ICMP echo requests over IPv4 and IPv6 are supported as probe packets. It runs on Linux and macOS.
 
 # Installation
 
@@ -81,7 +81,7 @@ The list always has `hop_limit` hops. It includes the hops after the target, and
 
 ###  Each result item
 
-If received a response,
+If a response was received, the item is:
 ```
 (from_addr, delay_sec, is_target)
 ```
@@ -106,9 +106,9 @@ The item also has the `unreachable` attribute. It is `None`, or one of the follo
 
 `is_target` is `True` if the target itself sent the message.
 
-Its type is `tsubame.Response`, and `probe()` returns `list[list[Response | None]]`. The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON. Refer to the attribute to distinguish the reasons.
+Its type is `tsubame.Response`, and `probe()` returns `list[list[Response | None]]`. The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON.
 
-else
+If no response was received, the item is:
 ```
 None
 ```
