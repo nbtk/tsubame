@@ -35,6 +35,8 @@ results = tr.probe(host, hop_limit=8, count=1, timeout=1.0, ident=None,
                    family=socket.AF_UNSPEC)
 ```
 
+Only `host` is required. The values above are the defaults.
+
 ### host
 
 A target host name string or an IP address string. A link-local IPv6 address needs the interface name, such as `fe80::1%eth0`.
