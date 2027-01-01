@@ -9,7 +9,6 @@ import argparse
 import array
 import errno
 import itertools
-import math
 import select
 import struct
 import socket
@@ -78,10 +77,10 @@ class _ICMPv4:
             msg += b'\x00'
         csum = 0
         for i in range(0, len(msg), 2):
-            csum += int.from_bytes(msg[i: i + 2], sys.byteorder)
+            csum += int.from_bytes(msg[i: i + 2], 'big')
         while csum >> 16:
             csum = (csum >> 16) + (csum & 0xffff)
-        return (~csum & 0xffff).to_bytes(2, sys.byteorder)
+        return (~csum & 0xffff).to_bytes(2, 'big')
 
 
 class _ICMPv6:
@@ -179,7 +178,7 @@ def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
         (0x40, 0, 0, 8 + icmp.header_size + 4),
         (0x05, 0, 0, 1),  # skips 1
         (0x40, 0, 0, 4),  # a = the ones of the echo reply
-        (0x74, 0, 0, 8),  # a >>= 8, which removes the ttl and the count
+        (0x74, 0, 0, 8),  # a >>= 8, which removes the ttl and the probe number
         (0x15, 0, 1, int.from_bytes(ident + bytes((serial,)), 'big')),
         (0x06, 0, 0, 0xffffffff),  # accepts the whole message
         (0x06, 0, 0, 0))  # drops it
@@ -234,8 +233,7 @@ class _Socket:
         """Returns None if there was nothing to read."""
         poll = select.poll()
         poll.register(self.sk, select.POLLIN)
-        # rounds up in order not to spin with 0 ms
-        return self._read() if poll.poll(math.ceil(timeout * 1000)) else None
+        return self._read() if poll.poll(timeout * 1000) else None
 
     def _read(self) -> list[_Message]:
         raise NotImplementedError
@@ -389,8 +387,8 @@ def _check_arguments(host: object, hop_limit: object, count: object,
 class traceroute:
     __ECHO_MSG = b'underway on nuclear power'
 
-    # the upper byte of the sequence numbers. it tells the responses to each
-    # call of probe() in the same process, which has the same identifier.
+    # the upper byte of the sequence numbers. it tells apart the responses
+    # to the calls of probe() in one process, which have the same identifier.
     __serial = itertools.count(os.urandom(1)[0])
 
     def __receive(self, sk: _Socket, host_ip: bytes, wait: int | float,

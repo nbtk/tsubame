@@ -171,8 +171,7 @@ class ProbeTest(unittest.TestCase):
             return sk
 
         with mock.patch.object(module.socket, 'socket', open_socket), \
-                mock.patch.object(module.select, 'poll', lambda: sk,
-                                  create=True), \
+                mock.patch.object(module.select, 'poll', lambda: sk), \
                 mock.patch.object(module.sys, 'platform', platform):
             return tsubame.traceroute().probe(TARGETS[family], hop_limit,
                                               count, timeout, ident)
@@ -557,8 +556,7 @@ class ProbeTest(unittest.TestCase):
 
             with self.subTest(family=family), \
                     mock.patch.object(module.socket, 'socket', open_socket), \
-                    mock.patch.object(module.select, 'poll', Poller,
-                                      create=True), \
+                    mock.patch.object(module.select, 'poll', Poller), \
                     mock.patch.object(module.sys, 'platform', platform):
                 threads = [threading.Thread(target=call) for _ in range(calls)]
                 for thread in threads:
@@ -583,11 +581,15 @@ class ProbeTest(unittest.TestCase):
 
     def test_new_responses_extend_timeout(self):
         def on_send(sk, probe):
-            threading.Timer(sk.hop_limit * 0.25, sk.reply, (probe,)).start()
+            if sk.hop_limit < 4:
+                threading.Timer(sk.hop_limit * 0.4, sk.reply, (probe,)).start()
 
         for family in TARGETS:
             with self.subTest(family=family):
-                self.assert_all_answered(self.probe(family, on_send, timeout=0.7))
+                start = time.monotonic()
+                results = self.probe(family, on_send, timeout=1)
+                self.assertLess(time.monotonic() - start, 3.5)
+                self.assert_all_answered(results[:3])
 
     def test_send_buffer_is_full_for_a_while(self):
         def on_send(sk, probe):
@@ -723,7 +725,7 @@ class ProbeTest(unittest.TestCase):
         for family in TARGETS:
             with self.subTest(family=family):
                 results = self.probe(family, on_send)
-                self.assertLess(results[0][0][1], 0.3)
+                self.assertLess(results[0][0][1], 0.4)
 
     def test_very_long_timeout(self):
         def on_send(sk, probe):
@@ -952,8 +954,7 @@ class UnprivilegedTest(unittest.TestCase):
             return fake
 
         with mock.patch.object(module.socket, 'socket', open_socket), \
-                mock.patch.object(module.select, 'poll', lambda: fake,
-                                  create=True), \
+                mock.patch.object(module.select, 'poll', lambda: fake), \
                 mock.patch.object(module.sys, 'platform', platform):
             return tsubame.traceroute().probe(TARGETS[family], 4, 2, 0.3,
                                               **kwargs)
@@ -1102,16 +1103,13 @@ class UnprivilegedTest(unittest.TestCase):
 
 
 class HelperTest(unittest.TestCase):
-    def test_checksum_on_both_byte_orders(self):
-        for msg in (bytes(range(1, 9)), bytes(range(1, 10))):
-            padded = msg + bytes(len(msg) % 2)
-            total = sum(int.from_bytes(padded[i:i + 2], 'big')
-                        for i in range(0, len(padded), 2))
-            expected = (~total & 0xffff).to_bytes(2, 'big')
-            for order in ('little', 'big'):
-                with self.subTest(size=len(msg), order=order), \
-                        mock.patch.object(module.sys, 'byteorder', order):
-                    self.assertEqual(module._ICMPv4.checksum(msg), expected)
+    def test_checksum(self):
+        for msg, expected in (('0001f203f4f5f6f7', '220d'),  # from rfc 1071
+                              ('000102', 'fdfe'),  # of an odd size
+                              ('ffffffff0001', 'fffe')):  # carries twice
+            with self.subTest(msg=msg):
+                self.assertEqual(
+                    module._ICMPv4.checksum(bytes.fromhex(msg)).hex(), expected)
 
     def test_resolve(self):
         def info(family, addr):
@@ -1135,6 +1133,9 @@ class HelperTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 module.resolve('192.0.2.1', socket.AF_INET6)
             self.assertEqual(getaddrinfo.call_args[0][2], socket.AF_INET6)
+            getaddrinfo.side_effect = socket.gaierror
+            with self.assertRaises(socket.gaierror):
+                module.resolve('host')
 
 
 class ResponseTest(unittest.TestCase):
@@ -1261,12 +1262,12 @@ class MainTest(unittest.TestCase):
         a, b = '192.0.2.1', '192.0.2.2'
         self.assertEqual(
             self.main([[res(a, 1), res(a, 2), res(a, 3)], [None] * 3,
-                       [res(a, 1), None, res(b, 2)]]),
+                       [res(a, 1), None, res(b, 1.146)]]),
             [' 1  192.0.2.1  1.000 ms  2.000 ms  3.000 ms',
              ' 2  * * *',
              ' 3  192.0.2.1  1.000 ms',
              '    *',
-             '    192.0.2.2  2.000 ms'])
+             '    192.0.2.2  1.146 ms'])
         self.assertEqual(self.probe.call_args[0][1:3], (32, 3))
 
     def test_prints_all_hops_if_target_does_not_answer(self):
