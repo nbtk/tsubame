@@ -149,4 +149,4 @@ Use the `-4` or `-6` option to specify the IP version. By default, it follows th
 $ sudo tsubame -6 example.com
 ```
 
-The exit code is 0 when the trace is finished, even if the target did not answer, 1 if the host could not be resolved or the probe packets could not be sent, and 2 if the arguments are wrong.
+The exit code is 0 when the trace is finished, even if the target did not answer, 1 if the host could not be resolved or the probe packets could not be sent, 2 if the arguments are wrong, and 130 if it was interrupted with Ctrl-C.
