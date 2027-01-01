@@ -17,7 +17,6 @@ import socket
 import os
 import sys
 import time
-from collections.abc import Iterator
 from typing import Self, TypeAlias, cast
 
 _Sockaddr: TypeAlias = tuple[str, int] | tuple[str, int, int, int]
@@ -34,7 +33,7 @@ def resolve(host: str, family: int = socket.AF_UNSPEC,
              for info in socket.getaddrinfo(host, None, family, socket.SOCK_RAW)]
     # ipv4-mapped addresses are unreachable with icmpv6
     addrs = [info for info in infos
-             if _pack_addr(info[0], info[1][0])[:12] != bytes(10) + b'\xff\xff']
+             if socket.inet_pton(info[0], info[1][0])[:12] != bytes(10) + b'\xff\xff']
     if not addrs:
         raise OSError('no IPv4 or IPv6 address was found')
     return addrs[0]
@@ -125,10 +124,6 @@ class _ICMPv6:
 _ICMP: TypeAlias = type[_ICMPv4] | type[_ICMPv6]
 
 
-def _pack_addr(family: int, addr: str) -> bytes:
-    return socket.inet_pton(family, addr)
-
-
 def _parse_error(icmp: _ICMP, icmp_type_code: bytes) -> tuple[bool, str | None]:
     """Returns (is_error, unreachable) of the icmp type with code."""
     if icmp_type_code == icmp.TIME_EXCEEDED:
@@ -206,7 +201,8 @@ def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
 
 class _Socket:
     SEND_ATTEMPTS = 1
-    # seconds that all the calls of send() can wait in total
+    # seconds that all the calls of send() can wait in total, unless the
+    # timeout is longer
     SEND_WAIT = 0.5
 
     ident: bytes | bytearray
@@ -283,7 +279,7 @@ class _RawSocket(_Socket):
                 return []
             return [(addr, unreachable, org_dst_ip, org_msg)]
         if icmp_type_code == self.icmp.ECHO_REPLY:
-            return [(addr, None, _pack_addr(self.icmp.family, addr), icmp_msg)]
+            return [(addr, None, socket.inet_pton(self.icmp.family, addr), icmp_msg)]
         return []
 
 
@@ -328,7 +324,7 @@ class _LinuxPingSocket(_Socket):
             if (level, option) != self.icmp.recverr_opt:
                 continue
             offender = data[self.EXTENDED_ERR.size:][self.icmp.sockaddr_addr]
-            if len(offender) != len(_pack_addr(self.icmp.family, sockaddr[0])):
+            if len(offender) != len(socket.inet_pton(self.icmp.family, sockaddr[0])):
                 continue
             _, origin, icmp_type, code, _, _, _ = self.EXTENDED_ERR.unpack_from(data)
             is_error, unreachable = _parse_error(self.icmp,
@@ -337,7 +333,7 @@ class _LinuxPingSocket(_Socket):
                 # the message is the original echo request, and the address
                 # is its destination
                 return [(socket.inet_ntop(self.icmp.family, offender),
-                         unreachable, _pack_addr(self.icmp.family, sockaddr[0]),
+                         unreachable, socket.inet_pton(self.icmp.family, sockaddr[0]),
                          msg)]
         return []
 
@@ -350,7 +346,7 @@ class _LinuxPingSocket(_Socket):
         if msg[0:2] != self.icmp.ECHO_REPLY:
             return []
         return [(sockaddr[0], None,
-                 _pack_addr(self.icmp.family, sockaddr[0]), msg)]
+                 socket.inet_pton(self.icmp.family, sockaddr[0]), msg)]
 
 
 def _open_socket(icmp: _ICMP, ident: bytes | bytearray | None, serial: int,
@@ -411,7 +407,7 @@ class traceroute:
 
     # the upper byte of the sequence numbers. it tells the responses to each
     # call of probe() in the same process, which has the same identifier.
-    __serial: Iterator[int] = itertools.count(os.urandom(1)[0])
+    __serial = itertools.count(os.urandom(1)[0])
 
     def __recv_probe(self, sk: _Socket, host_ip: bytes, total: int,
                      timeout: int | float, xmit_records: dict[bytes, float],
@@ -448,7 +444,7 @@ class traceroute:
                 record = icmp_msg[6:8]
                 if record not in xmit_records or record in recv_records:
                     continue
-                reached = _pack_addr(sk.icmp.family, addr) == host_ip
+                reached = socket.inet_pton(sk.icmp.family, addr) == host_ip
                 recv_records[record] = (recv_timestamp,
                                         addr,
                                         reached,
@@ -456,8 +452,8 @@ class traceroute:
                 last = recv_timestamp
                 drain_until = None
 
-    def __xmit_probe(self, sk: _Socket, icmp: _ICMP, sockaddr: _Sockaddr,
-                     count: int, hop_limit: int, serial: int,
+    def __xmit_probe(self, sk: _Socket, sockaddr: _Sockaddr, count: int,
+                     hop_limit: int, serial: int,
                      xmit_records: dict[bytes, float]) -> None:
         for ttl in range(1, hop_limit + 1):
             sk.set_hop_limit(ttl)
@@ -465,8 +461,8 @@ class traceroute:
                 # ttl is up to 64 and count is up to 4
                 record = bytes((serial, (ttl - 1) << 2 | seq))
                 msg = sk.ident + record + self.__ECHO_MSG
-                csum = icmp.checksum(icmp.ECHO_REQUEST + msg)
-                msg = icmp.ECHO_REQUEST + csum + msg
+                csum = sk.icmp.checksum(sk.icmp.ECHO_REQUEST + msg)
+                msg = sk.icmp.ECHO_REQUEST + csum + msg
                 # the receiver ignores the responses to unknown records
                 xmit_records[record] = time.monotonic()
                 xmit_records[record] = sk.send(msg, sockaddr)
@@ -482,7 +478,7 @@ class traceroute:
         _check_arguments(host, hop_limit, count, timeout, ident)
         family, sockaddr = resolve(host, family)
         icmp = _ICMPv6 if family == socket.AF_INET6 else _ICMPv4
-        host_ip = _pack_addr(family, sockaddr[0])
+        host_ip = socket.inet_pton(family, sockaddr[0])
         xmit_records: dict[bytes, float] = {}  # in order of transmission
         recv_records: dict[bytes, tuple[float, str, bool, str | None]] = {}
         xmit_done = threading.Event()
@@ -502,7 +498,6 @@ class traceroute:
             try:
                 recv_thread.start()
                 self.__xmit_probe(sk,
-                                  icmp,
                                   sockaddr,
                                   count,
                                   hop_limit,
