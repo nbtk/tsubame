@@ -170,7 +170,7 @@ class Response(tuple[str, float, bool]):
 def _expand_receive_buffer(sk: socket.socket) -> None:
     # the default size of linux is too small for the responses to 256 probes
     # that are received at once
-    size = 1 << 18
+    size = 1 << 19
     try:
         if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
             sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
@@ -470,8 +470,7 @@ class traceroute:
                 record = icmp_msg[6:8]
                 if record not in xmit_records or record in recv_records:
                     continue
-                if unreachable and _pack_addr(sk.icmp.family, addr) == host_ip:
-                    # the target itself rejected the probe
+                if _pack_addr(sk.icmp.family, addr) == host_ip:
                     reached = True
                 recv_records[record] = (recv_timestamp,
                                         addr,
@@ -503,10 +502,10 @@ class traceroute:
               ident: bytes | bytearray | None = None,
               family: int = socket.AF_UNSPEC,
               ) -> list[list[Response | None]]:
+        _check_arguments(hop_limit, count, timeout, ident)
         family, sockaddr = resolve(host, family)
         icmp = _ICMPv6 if family == socket.AF_INET6 else _ICMPv4
         host_ip = _pack_addr(family, sockaddr[0])
-        _check_arguments(hop_limit, count, timeout, ident)
         xmit_records: dict[bytes, float] = {}  # the xmit timestamps in order of transmission
         recv_records: dict[bytes, tuple[float, str, bool, str | None]] = {}
         xmit_done = threading.Event()
@@ -580,9 +579,12 @@ def _last_hop_to_print(results: list[list[Response | None]]) -> int:
 
 
 def _timeout_arg(value: str) -> float:
-    timeout = float(value)
+    try:
+        timeout = float(value)
+    except ValueError:
+        timeout = -1
     if not 0 <= timeout < float('inf'):
-        raise ValueError
+        raise argparse.ArgumentTypeError('must be a finite number of 0 or more')
     return timeout
 
 

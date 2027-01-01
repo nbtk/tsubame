@@ -231,7 +231,7 @@ class ProbeTest(unittest.TestCase):
                 mock.patch.object(FakeSocket, 'setsockopt', record):
             self.probe(socket.AF_INET, lambda sk, probe: sk.reply(probe))
         self.assertGreaterEqual(
-            options[socket.SOL_SOCKET, socket.SO_RCVBUF], 1 << 18)
+            options[socket.SOL_SOCKET, socket.SO_RCVBUF], 1 << 19)
 
     def test_clock_adjustment(self):
         clock = itertools.count(10 ** 9, -3600)
@@ -315,6 +315,22 @@ class ProbeTest(unittest.TestCase):
             self.assert_all_answered(self.probe(
                 socket.AF_INET, lambda sk, probe: sk.reply(probe),
                 platform='linux'))
+
+    def test_time_exceeded_from_target(self):
+        def on_send(sk, probe):
+            sk.router = sk.target
+            sk.exceed(sk.ip_header(sk.target) + probe)
+
+        for family in self.each_family():
+            results = self.probe(family, on_send)
+            self.assertEqual([(hop[0][2], hop[0].unreachable)
+                              for hop in results], [(True, None)] * 4)
+
+    def test_arguments_are_checked_before_resolving(self):
+        with mock.patch.object(module, 'resolve') as resolve, \
+                self.assertRaises(ValueError):
+            tsubame.traceroute().probe('host', hop_limit=65)
+        resolve.assert_not_called()
 
     def test_link_local_target_with_scope_id(self):
         def on_send(sk, probe):
@@ -1040,11 +1056,13 @@ class MainTest(unittest.TestCase):
             self.main([[None]], *args)
             self.assertEqual(self.probe.call_args[0][3], timeout)
         for value in ('-1', 'nan', 'inf', 'x'):
+            err = io.StringIO()
             with self.subTest(value=value), \
-                    contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stderr(err), \
                     self.assertRaises(SystemExit) as raised:
-                self.main([[None]], '-w', value)
+                self.main([[None]], '-w' + value)
             self.assertEqual(raised.exception.code, 2)
+            self.assertIn('must be a finite number', err.getvalue())
 
     def test_prints_all_rejecting_addresses(self):
         router = module.Response('192.0.2.1', 0.001, False, '!H')

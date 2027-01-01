@@ -9,9 +9,11 @@
 ### Fixed
 
 - `probe()` lost results when `timeout` was an integer too large to convert to a float. It raises `ValueError` now.
+- Responses could be lost on macOS when several calls of `probe()` ran in parallel, because the receive buffer was too small. Many parallel calls can still lose them.
 - An ICMP error message about a packet other than an echo request, such as a UDP packet, could be recorded as the response to a probe packet with raw sockets.
 - With raw sockets on Linux, responses could be lost or have too long delays when many calls of `probe()` ran in parallel.
-- The command could probe an IPv4 address over IPv6 on macOS in a network with NAT64, even with the `-4` option.
+- The command could use IPv6 on macOS even with the `-4` option.
+- `is_target` was `False` if the target itself sent a time exceeded message.
 - The command failed on Linux when an IPv6 address other than a link-local one had a scope id.
 - Some IPv6 addresses that start with `::ffff:` but are not IPv4-mapped, such as those in `::ffff:0:0:0/96`, were rejected as if they were.
 
