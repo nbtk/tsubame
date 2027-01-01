@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.0rc1
+
+### Added
+
+- Type hints. `Response`, the type of each result, can be imported from `tsubame`.
+
+### Fixed
+
+- `probe()` raises `TypeError` if `host` is not a `str`. `bytes` was accepted before.
+- With `timeout=0`, responses that had already arrived could be lost if other threads were busy.
+- `probe()` could hang or leave a thread running when it was interrupted with Ctrl-C. It no longer uses a thread.
+- The command printed a traceback when it was interrupted with Ctrl-C.
+- `probe()` lost results when `timeout` was an integer too large to convert to a float. It raises `ValueError` now.
+- Responses could be lost on macOS when several calls of `probe()` ran in parallel, because the receive buffer was too small. Many parallel calls can still lose them.
+- An ICMP error message about a packet other than an echo request, such as a UDP packet, could be recorded as the response to a probe packet with raw sockets.
+- With raw sockets on Linux, responses could be lost when many calls of `probe()` ran in parallel. Their delays are also more accurate now, but can still be too long.
+- The command could use IPv6 on macOS even with the `-4` option.
+- `is_target` was `False` if the target itself sent a time exceeded message.
+- The command failed on Linux when an IPv6 address other than a link-local one had a scope id.
+- Some IPv6 addresses that start with `::ffff:` but are not IPv4-mapped, such as those in `::ffff:0:0:0/96`, were rejected as if they were.
+
 ## 0.9.1
 
 ### Incompatible changes

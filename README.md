@@ -2,23 +2,28 @@
 
 # Overview
 
-This is a traceroute module written in Python. The module sends speculative probe packets and gets the results immediately. ICMP echo requests over IPv4 and IPv6 are supported as probe packets.
+This is a traceroute module written in Python. The module sends the probe packets for all hops at once instead of hop by hop, so the results are available quickly. ICMP echo requests over IPv4 and IPv6 are supported as probe packets. It runs on Linux and macOS.
 
 # Installation
 
-Python 3.11 or later is required.
+Python 3.11 or later is required. With an older version, `pip` installs an old release that lacks many of the features described here.
 
 ```
-$ sudo pip install tsubame
+$ sudo python3 -m venv /opt/tsubame
+$ sudo /opt/tsubame/bin/pip install tsubame
+$ sudo mkdir -p /usr/local/bin
+$ sudo ln -s /opt/tsubame/bin/tsubame /usr/local/bin/tsubame
 ```
+
+A virtual environment is used because many distributions do not allow `pip` to install packages for the system Python interpreter.
+
+To use the module in your program, run `pip install tsubame` in the virtual environment of the program instead.
 
 # Usage
 ## Permission
-You need to have super user privileges or set CAP_NET_RAW capability to the Python interpreter binary.
+Super user privileges are required. On Linux, the `CAP_NET_RAW` capability is also enough, and neither is needed if the `net.ipv4.ping_group_range` sysctl parameter includes one of your groups, which many distributions allow by default. It applies to both IPv4 and IPv6.
 
-On Linux, neither is needed if the `net.ipv4.ping_group_range` sysctl parameter includes one of your groups, which many distributions allow by default. It applies to both IPv4 and IPv6. Without privileges, `tsubame` uses ICMP datagram sockets instead of raw sockets automatically.
-
-## Programing Interface
+## Programming Interface
 ```python
 import socket
 from tsubame import traceroute
@@ -30,9 +35,11 @@ results = tr.probe(host, hop_limit=8, count=1, timeout=1.0, ident=None,
                    family=socket.AF_UNSPEC)
 ```
 
+Only `host` is required. The values above are the defaults.
+
 ### host
 
-A target host name string or an IP address string.
+A target host name string or an IP address string. A link-local IPv6 address needs the interface name, such as `fe80::1%eth0`.
 
 ### hop_limit
 
@@ -44,15 +51,21 @@ The number of probe packets for each hop. It must be an integer from 1 to 4.
 
 ### timeout
 
-Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period after the last probe packet is sent. If the send buffer is full, sending waits for this period or 0.5 seconds in total, whichever is longer, and the probe packets that could not be sent are treated as unanswered.
+Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period after the last probe packet is sent. If the send buffer is full, sending waits up to this period or 0.5 seconds in total, whichever is longer, and the probe packets that still cannot be sent are treated as unanswered.
 
 ### ident
 
-Identifier for parallel execution. The size must be 2 bytes. By default, the PID will be set. Calls of `probe()` in the same process can share a value, because they are also distinguished by the sequence numbers, unless `probe()` is called more than 256 times while responses to the first of them can still arrive. A unique value must be set for each process. When running without privileges on Linux, the kernel chooses an unused value by default or if `b'\x00\x00'` is given, and an error is raised if the given value is used by another ICMP datagram socket. Therefore, parallel calls cannot share a given value there, even in the same process. Raw sockets that use the same value are not detected.
+The ICMP identifier, as 2 bytes of type `bytes`. By default, a value is chosen automatically. If you set it, use a different value for each process. Parallel calls of `probe()` in the same process can share a value, except when running without privileges on Linux, where an error is raised if the value is already in use.
+
+When many calls run in parallel, `delay_sec` can be too long. On macOS, responses can also be lost.
 
 ### family
 
 Address family. `socket.AF_INET` for IPv4 or `socket.AF_INET6` for IPv6. By default (`socket.AF_UNSPEC`), the first address of the host in the order of the operating system is used. If the host has both, IPv6 usually comes first where it is available. Specify the family if your program depends on it.
+
+### Errors
+
+`TypeError` or `ValueError` is raised for a wrong argument, and `OSError` for an error of the operating system, such as `socket.gaierror` for an unknown host or `PermissionError` without the necessary privileges.
 
 ## Result Structure
 
@@ -66,9 +79,11 @@ Address family. `socket.AF_INET` for IPv4 or `socket.AF_INET6` for IPv6. By defa
 ]
 ```
 
+The list always has `hop_limit` hops. It includes the hops after the target, and the target usually answers those probes, too. The first hop that has an item whose `is_target` is `True` is the distance to the target.
+
 ###  Each result item
 
-If received a response,
+If a response was received, the item is:
 ```
 (from_addr, delay_sec, is_target)
 ```
@@ -91,11 +106,11 @@ The item also has the `unreachable` attribute. It is `None`, or one of the follo
 | `!C` | Precedence cutoff in effect |
 | `!<code>` | Other ICMP codes in angle brackets, such as `!<3>` (IPv4) and `!<4>` (IPv6) for port unreachable |
 
-`is_target` is `True` if the target itself sent the message.
+`is_target` is `True` if the target itself sent the response.
 
-The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON. Refer to the attribute to distinguish the reasons.
+The type of the item is `tsubame.Response`, and `probe()` returns `list[list[Response | None]]`. The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON.
 
-else
+If no response was received, the item is:
 ```
 None
 ```
@@ -103,19 +118,19 @@ None
 # Example
 
 ## Simple traceroute command
-You can use as a traceroute command as follows.
+You can use it as a traceroute command as follows.
 ```
 $ sudo tsubame example.com
 traceroute to example.com (93.184.216.34), 32 hops max
-1  192.168.1.1  1.146 ms  1.374 ms  1.616 ms
-2  * * *
-3  * * *
-4  * * *
-5  * * *
-6  111.87.3.234  118.376 ms  118.503 ms  119.928 ms
-7  62.115.180.213  123.618 ms  123.894 ms  125.392 ms
-8  62.115.155.89  120.319 ms  121.756 ms  122.066 ms
-9  152.195.85.133  121.776 ms  123.551 ms  123.544 ms
+ 1  192.168.1.1  1.146 ms  1.374 ms  1.616 ms
+ 2  * * *
+ 3  * * *
+ 4  * * *
+ 5  * * *
+ 6  111.87.3.234  118.376 ms  118.503 ms  119.928 ms
+ 7  62.115.180.213  123.618 ms  123.894 ms  125.392 ms
+ 8  62.115.155.89  120.319 ms  121.756 ms  122.066 ms
+ 9  152.195.85.133  121.776 ms  123.551 ms  123.544 ms
 10  93.184.216.34  127.130 ms  127.199 ms  129.053 ms
 ```
 
@@ -124,9 +139,7 @@ If a destination unreachable message is received, the string in the table above 
  3  192.0.2.1  1.146 ms !H  1.374 ms !H  1.616 ms !H
 ```
 
-Routers limit the rate of these messages, so some of them can be missing. If the hops just before it are `*`, the router may actually be at one of those hops.
-
-Use the `-w` option to change the time to wait for the next response, which is 1 second by default. A router usually takes about 3 seconds to report that a host on its network does not exist, so a longer time is needed to see it.
+Use the `-w` option to change the time to wait for the next response, which is 1 second by default.
 ```
 $ sudo tsubame -w 5 example.com
 ```
@@ -135,3 +148,5 @@ Use the `-4` or `-6` option to specify the IP version. By default, it follows th
 ```
 $ sudo tsubame -6 example.com
 ```
+
+The exit code is 0 when the trace is finished, even if the target did not answer, 1 if the host could not be resolved or the probe packets could not be sent, 2 if the arguments are wrong, and 130 if it was interrupted with Ctrl-C.

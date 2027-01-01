@@ -17,14 +17,14 @@ setuptools.setup(
     long_description_content_type='text/markdown',
     url='https://github.com/nbtk/tsubame',
     author='nbtk',
-    license='BSD',
+    license_expression='BSD-3-Clause',
     classifiers=[
-        'Development Status :: 3 - Alpha',
+        'Development Status :: 4 - Beta',
         'Programming Language :: Python :: 3',
-        'License :: OSI Approved :: BSD License',
+        'Typing :: Typed',
     ],
     packages=setuptools.find_packages(),
-    install_requires=[],
+    package_data={'tsubame': ['py.typed']},
     python_requires='>=3.11',
     entry_points={
         'console_scripts': [
