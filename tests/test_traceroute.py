@@ -2,6 +2,7 @@ import contextlib
 import copy
 import ctypes
 import errno
+import gc
 import io
 import itertools
 import json
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 import unittest
+import weakref
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -568,17 +570,6 @@ class ProbeTest(unittest.TestCase):
                      for result in results],
                     [{sk.router} for sk in sockets])
 
-    def test_receive_buffer_is_optional(self):
-        def limited(sk, level, option, value, set=FakeSocket.setsockopt):
-            if (level, option) == (socket.SOL_SOCKET, socket.SO_RCVBUF):
-                raise OSError(errno.ENOBUFS, 'limited')
-            set(sk, level, option, value)
-
-        with mock.patch.object(FakeSocket, 'getsockopt', lambda *args: 8192), \
-                mock.patch.object(FakeSocket, 'setsockopt', limited):
-            self.assert_all_answered(self.probe(
-                socket.AF_INET, lambda sk, probe: sk.reply(probe)))
-
     def test_new_responses_extend_timeout(self):
         def on_send(sk, probe):
             if sk.hop_limit < 4:
@@ -1087,6 +1078,19 @@ class UnprivilegedTest(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2)
         self.assert_all_answered(results[:1])
         self.assertEqual(results[1:], [[None] * 2] * 3)
+
+    def test_nothing_is_kept_after_the_call(self):
+        def call():
+            fake = FakePingSocket(socket.AF_INET, lambda ttl: None)
+            self.assert_all_answered(self.probe(socket.AF_INET, fake,
+                                                raw_error=PermissionError))
+            return weakref.ref(fake)
+
+        gc.disable()
+        try:
+            self.assertIsNone(call()())
+        finally:
+            gc.enable()
 
     def test_not_permitted(self):
         for platform, dgram_error in (('linux', PermissionError('dgram')),

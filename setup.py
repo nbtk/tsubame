@@ -25,7 +25,6 @@ setuptools.setup(
     ],
     packages=setuptools.find_packages(),
     package_data={'tsubame': ['py.typed']},
-    install_requires=[],
     python_requires='>=3.11',
     entry_points={
         'console_scripts': [

@@ -156,11 +156,8 @@ class Response(tuple[str, float, bool]):
 def _expand_receive_buffer(sk: socket.socket) -> None:
     # the default size is too small for the responses to 256 probes
     size = 1 << 19
-    try:
-        if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
-            sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
-    except OSError:
-        pass
+    if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
+        sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
 
 
 def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
@@ -342,11 +339,10 @@ def _open_socket(icmp: _ICMP, ident: bytes | bytearray | None,
     except PermissionError as error:
         if not sys.platform.startswith('linux'):
             raise
-        raw_error = error
-    try:
-        return _LinuxPingSocket(icmp, ident)
-    except PermissionError:
-        raise raw_error
+        try:
+            return _LinuxPingSocket(icmp, ident)
+        except PermissionError:
+            raise error
 
 
 def _check_arguments(host: object, hop_limit: object, count: object,
@@ -377,7 +373,7 @@ def _check_arguments(host: object, hop_limit: object, count: object,
         raise ValueError('the "timeout" argument must be a finite number of 0 or more but ' +
                          str(timeout) + ' was given')
     if ident is not None:
-        if not (isinstance(ident, bytes) or isinstance(ident, bytearray)):
+        if not isinstance(ident, (bytes, bytearray)):
             raise TypeError('the "ident" argument must be bytes type or bytearray type but ' +
                             type(ident).__name__ + ' type was given')
         if len(ident) != 2:
@@ -576,7 +572,7 @@ def _main() -> int:
                     unreachable = True
             prev_addr = addr
         print('')
-        if reached is True or (unreachable and ttl >= last_ttl):
+        if reached or (unreachable and ttl >= last_ttl):
             break
 
     return 0
