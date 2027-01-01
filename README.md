@@ -137,6 +137,8 @@ If a destination unreachable message is received, the string in the table above 
 
 Routers limit the rate of these messages, so some of them can be missing. If the hops just before it are `*`, the router may actually be at one of those hops.
 
+Some networks that share an IPv4 address among users, such as the ones with MAP-E (v6 Plus in Japan), may not return the ICMP errors about ICMP probe packets. If the hops on the way are `*` only over IPv4, try the `-6` option.
+
 Use the `-w` option to change the time to wait for the next response, which is 1 second by default. A router usually takes about 3 seconds to report that a host on its network does not exist, so a longer time is needed to see it.
 ```
 $ sudo tsubame -w 5 example.com

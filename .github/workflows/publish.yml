@@ -15,10 +15,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       matrix:
+        os: [ubuntu-latest, macos-latest]
         python-version: ['3.11', '3.x']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,6 +29,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m unittest discover tests
+      # the tests use fake sockets. the build job does the same on Linux.
+      - name: Trace the loopback addresses with raw sockets on macOS
+        if: runner.os == 'macOS'
+        run: |
+          sudo "$(which python)" -m tsubame.traceroute 127.0.0.1 | grep '^ 1  127\.0\.0\.1  .* ms$'
+          sudo "$(which python)" -m tsubame.traceroute ::1 | grep '^ 1  ::1  .* ms$'
 
   build:
     runs-on: ubuntu-latest
@@ -46,7 +53,6 @@ jobs:
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install --no-deps dist/*.whl
           cd /tmp && /tmp/venv/bin/tsubame -h
-      # the tests use fake sockets, so only these steps check it with a real kernel
       - name: Trace the loopback addresses with raw sockets
         run: |
           sudo /tmp/venv/bin/tsubame 127.0.0.1 | grep '^ 1  127\.0\.0\.1  .* ms$'
