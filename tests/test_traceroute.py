@@ -677,10 +677,11 @@ class ProbeTest(unittest.TestCase):
     def test_transmission_error(self):
         def on_send(sk, probe):
             sockets.append(sk)
-            raise OSError('no route to host')
+            if len(sockets) == failing:
+                raise OSError(errno.EHOSTUNREACH, 'no route to host')
 
-        for family in TARGETS:
-            with self.subTest(family=family):
+        for family, failing in itertools.product(TARGETS, (1, 3)):
+            with self.subTest(family=family, failing=failing):
                 sockets = []
                 with self.assertRaisesRegex(OSError, 'no route to host'):
                     self.probe(family, on_send, timeout=2)
@@ -861,6 +862,8 @@ class FakePingSocket:
         self.blocking = blocking
 
     def bind(self, sockaddr):
+        # the kernel allows sockets to share an identifier by default
+        assert self.options[socket.SOL_SOCKET, socket.SO_REUSEADDR] == 0
         if self.bind_error:
             raise self.bind_error
         self.port = sockaddr[1] or 0x1234
@@ -973,9 +976,6 @@ class UnprivilegedTest(unittest.TestCase):
     def test_socket_options(self):
         fake = FakePingSocket(socket.AF_INET, lambda ttl: None)
         self.probe(socket.AF_INET, fake)
-        # the kernel allows sockets to share an identifier by default
-        self.assertEqual(
-            fake.options[socket.SOL_SOCKET, socket.SO_REUSEADDR], 0)
         self.assertGreater(
             fake.options[socket.SOL_SOCKET, socket.SO_RCVBUF], 212992)
 
