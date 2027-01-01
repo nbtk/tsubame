@@ -337,7 +337,7 @@ class ProbeTest(unittest.TestCase):
             # the kernel needs the scope id to choose the interface
             self.assertEqual(sk.sockaddr, ('fe80::99', 0, 0, 1))
             sk.target = 'fe80::99'
-            sk.reject(probe, 1, 'fe80::99%eth0')
+            sk.reject(probe, 1, 'fe80::99')
 
         with mock.patch.object(module, 'resolve', lambda host, family: (
                 socket.AF_INET6, ('fe80::99', 0, 0, 1))):
@@ -606,6 +606,20 @@ class ProbeTest(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 1)
             self.assertLessEqual(threading.active_count(), before)
 
+    def test_interrupt_while_starting_receiver(self):
+        start = threading.Thread.start
+
+        def interrupted(thread):
+            start(thread)
+            raise KeyboardInterrupt
+
+        for family in self.each_family():
+            before = threading.active_count()
+            with mock.patch.object(threading.Thread, 'start', interrupted), \
+                    self.assertRaises(KeyboardInterrupt):
+                self.probe(family, lambda sk, probe: None)
+            self.assertLessEqual(threading.active_count(), before)
+
     def test_late_response_within_timeout(self):
         # longer than the polling interval of the receiver
         def on_send(sk, probe):
@@ -673,6 +687,11 @@ class ProbeTest(unittest.TestCase):
             with self.subTest(**kwargs), self.assertRaises(error):
                 self.probe(socket.AF_INET, lambda sk, probe: sk.reply(probe),
                            **kwargs)
+
+    def test_invalid_host(self):
+        for host in (None, 1, b'127.0.0.1'):
+            with self.subTest(host=host), self.assertRaises(TypeError):
+                tsubame.traceroute().probe(host)
 
     def test_family(self):
         for family in self.each_family():
@@ -1106,6 +1125,15 @@ class MainTest(unittest.TestCase):
                     contextlib.redirect_stderr(err):
                 self.assertEqual(module.main(), 1)
                 self.assertIn(message, err.getvalue())
+
+    def test_interrupt(self):
+        for name in ('resolve', 'traceroute'):
+            with self.subTest(name=name), \
+                    mock.patch.object(module, name,
+                                      side_effect=KeyboardInterrupt), \
+                    mock.patch.object(sys, 'argv', ['tsubame', '192.0.2.99']), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(), 130)
 
     def test_stops_at_unreachable(self):
         router = module.Response('192.0.2.1', 0.001, False)

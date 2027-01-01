@@ -21,22 +21,17 @@ from collections.abc import Iterator
 from typing import Self, TypeAlias, cast
 
 _Sockaddr: TypeAlias = tuple[str, int] | tuple[str, int, int, int]
-# (addr, reached, unreachable, dst_ip, echo_msg)
-_Message: TypeAlias = tuple[str, bool, str | None, bytes, bytes]
+# (addr, unreachable, dst_ip, echo_msg)
+_Message: TypeAlias = tuple[str, str | None, bytes, bytes]
 
 
 def resolve(host: str, family: int = socket.AF_UNSPEC,
             ) -> tuple[socket.AddressFamily, _Sockaddr]:
-    """Returns (family, sockaddr) of the host.
-
-    The first address in the order of the operating system is used, so the
-    family follows its preference unless specified.
-    """
+    """Returns the first usable address in the order of the operating system."""
     if family not in (socket.AF_UNSPEC, socket.AF_INET, socket.AF_INET6):
         raise ValueError('the "family" argument must be AF_UNSPEC, AF_INET or AF_INET6')
     infos = [(info[0], cast(_Sockaddr, info[4]))
-             for info in socket.getaddrinfo(host, None, family, socket.SOCK_RAW)
-             if info[0] in (socket.AF_INET, socket.AF_INET6)]
+             for info in socket.getaddrinfo(host, None, family, socket.SOCK_RAW)]
     # ipv4-mapped addresses are unreachable with icmpv6
     addrs = [info for info in infos
              if _pack_addr(info[0], info[1][0])[:12] != bytes(10) + b'\xff\xff']
@@ -52,8 +47,8 @@ class _ICMPv4:
     recverr_opt = (socket.IPPROTO_IP, 11)  # IP_RECVERR on linux
     # where the address is in struct sockaddr_in
     sockaddr_addr = slice(4, 8)
-    header_size = 20  # of the ip header of the probe packets
-    # bpf: x = the size of the ip header, which precedes the icmp message
+    header_size = 20  # of the probe packets, which have no ip options
+    # bpf: x = the size of the ip header
     filter_load_offset = (0xb1, 0, 0, 0)
 
     ECHO_REPLY = b'\x00\x00'
@@ -98,8 +93,8 @@ class _ICMPv6:
     recverr_opt = (socket.IPPROTO_IPV6, 25)  # IPV6_RECVERR on linux
     # where the address is in struct sockaddr_in6
     sockaddr_addr = slice(8, 24)
-    header_size = 40  # of the ip header of the probe packets
-    # bpf: x = 0, because there is no ip header
+    header_size = 40
+    # bpf: x = 0
     filter_load_offset = (0x01, 0, 0, 0)
 
     ECHO_REPLY = b'\x81\x00'
@@ -118,13 +113,12 @@ class _ICMPv6:
     def parse_original(dgram: bytes) -> tuple[bytes, bytes]:
         # the probe packets have no extension headers
         if dgram[6:7] != bytes((socket.IPPROTO_ICMPV6,)):
-            # matches no probe
             return b'', b''
         return dgram[24:40], dgram[40:]
 
     @staticmethod
     def checksum(msg: bytes) -> bytes:
-        # the kernel calculates it because it covers the pseudo header
+        # the kernel calculates it
         return b'\x00\x00'
 
 
@@ -132,8 +126,7 @@ _ICMP: TypeAlias = type[_ICMPv4] | type[_ICMPv6]
 
 
 def _pack_addr(family: int, addr: str) -> bytes:
-    # removes the scope id of a link-local address, e.g. fe80::1%eth0
-    return socket.inet_pton(family, addr.split('%')[0])
+    return socket.inet_pton(family, addr)
 
 
 def _parse_error(icmp: _ICMP, icmp_type_code: bytes) -> tuple[bool, str | None]:
@@ -168,8 +161,7 @@ class Response(tuple[str, float, bool]):
 
 
 def _expand_receive_buffer(sk: socket.socket) -> None:
-    # the default size of linux is too small for the responses to 256 probes
-    # that are received at once
+    # the default size is too small for the responses to 256 probes
     size = 1 << 19
     try:
         if sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < size:
@@ -182,8 +174,7 @@ def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
                    serial: int) -> None:
     """Lets a raw socket on linux receive only the responses to one call.
 
-    Otherwise it also receives the ones to all the parallel calls. They would
-    fill the receive buffer and delay reading.
+    Otherwise those to parallel calls would fill the receive buffer.
     """
     # a classic bpf program: (code, jump if true, jump if false, operand)
     program = (
@@ -205,7 +196,7 @@ def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
         sk.setsockopt(socket.SOL_SOCKET, 26, fprog)  # SO_ATTACH_FILTER
     except OSError:
         return
-    # removes what was received before, which cannot be a response to this call
+    # removes what was received before the filter was attached
     while True:
         try:
             sk.recv(1)
@@ -215,8 +206,7 @@ def _attach_filter(sk: socket.socket, icmp: _ICMP, ident: bytes | bytearray,
 
 class _Socket:
     SEND_ATTEMPTS = 1
-    # how long all the calls of send() can wait for the send buffer in total,
-    # unless the timeout is longer
+    # seconds that all the calls of send() can wait in total
     SEND_WAIT = 0.5
 
     ident: bytes | bytearray
@@ -227,8 +217,6 @@ class _Socket:
         self.send_wait = max(self.SEND_WAIT, timeout)
         self.sk = socket.socket(icmp.family, socket_type, icmp.proto)
         _expand_receive_buffer(self.sk)
-        # a timeout of the socket would affect both sending and receiving,
-        # which run in different threads
         self.sk.setblocking(False)
 
     def close(self) -> None:
@@ -250,8 +238,7 @@ class _Socket:
                         error.errno == errno.ENOBUFS):
                     # the send buffer or the queue of the interface is full
                     if self.send_wait <= 0:
-                        # gives up this probe as if it was lost on the way,
-                        # in order not to lose the other results
+                        # gives up this probe, but keeps the other results
                         return timestamp
                     time.sleep(0.001)
                     self.send_wait -= time.monotonic() - timestamp
@@ -261,18 +248,11 @@ class _Socket:
                     raise
 
     def receive(self, timeout: int | float) -> list[_Message] | None:
-        """Returns a list of (addr, reached, unreachable, dst_ip, echo_msg).
-
-        Returns None if there was nothing to read.
-        """
-        if hasattr(select, 'poll'):
-            poll = select.poll()
-            poll.register(self.sk, select.POLLIN)
-            # rounds up in order not to spin with 0 ms
-            readable = bool(poll.poll(math.ceil(timeout * 1000)))
-        else:
-            readable = bool(select.select([self.sk], [], [], timeout)[0])
-        return self._read() if readable else None
+        """Returns None if there was nothing to read."""
+        poll = select.poll()
+        poll.register(self.sk, select.POLLIN)
+        # rounds up in order not to spin with 0 ms
+        return self._read() if poll.poll(math.ceil(timeout * 1000)) else None
 
     def _read(self) -> list[_Message]:
         raise NotImplementedError
@@ -301,9 +281,9 @@ class _RawSocket(_Socket):
             org_dst_ip, org_msg = self.icmp.parse_original(icmp_msg[8:])
             if org_msg[0:2] != self.icmp.ECHO_REQUEST:
                 return []
-            return [(addr, False, unreachable, org_dst_ip, org_msg)]
+            return [(addr, unreachable, org_dst_ip, org_msg)]
         if icmp_type_code == self.icmp.ECHO_REPLY:
-            return [(addr, True, None, _pack_addr(self.icmp.family, addr), icmp_msg)]
+            return [(addr, None, _pack_addr(self.icmp.family, addr), icmp_msg)]
         return []
 
 
@@ -318,8 +298,7 @@ class _LinuxPingSocket(_Socket):
     EXTENDED_ERR = struct.Struct('=IBBBBII')
     ORIGINS = (2, 3)  # SO_EE_ORIGIN_ICMP, SO_EE_ORIGIN_ICMP6
     # each received error can make sendto() fail twice, when it is queued and
-    # when the error before it is dequeued, and there are at most 256 probes.
-    # this is enough to tell them from a permanent error.
+    # when the error before it is dequeued. 256 probes cannot reach this number.
     SEND_ATTEMPTS = 1024
 
     def __init__(self, icmp: _ICMP, ident: bytes | bytearray | None,
@@ -330,7 +309,6 @@ class _LinuxPingSocket(_Socket):
             # otherwise sockets can share an identifier, and only one of them
             # receives the responses
             self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-            # the kernel chooses an unused one if the port number is 0
             self.sk.bind(('', int.from_bytes(ident or b'', 'big')))
             self.ident = self.sk.getsockname()[1].to_bytes(2, 'big')
         except BaseException:
@@ -358,7 +336,7 @@ class _LinuxPingSocket(_Socket):
             if origin in self.ORIGINS and is_error:
                 # the message is the original echo request, and the address
                 # is its destination
-                return [(socket.inet_ntop(self.icmp.family, offender), False,
+                return [(socket.inet_ntop(self.icmp.family, offender),
                          unreachable, _pack_addr(self.icmp.family, sockaddr[0]),
                          msg)]
         return []
@@ -371,7 +349,7 @@ class _LinuxPingSocket(_Socket):
             return []
         if msg[0:2] != self.icmp.ECHO_REPLY:
             return []
-        return [(sockaddr[0], True, None,
+        return [(sockaddr[0], None,
                  _pack_addr(self.icmp.family, sockaddr[0]), msg)]
 
 
@@ -391,8 +369,11 @@ def _open_socket(icmp: _ICMP, ident: bytes | bytearray | None, serial: int,
         raise raw_error
 
 
-def _check_arguments(hop_limit: object, count: object, timeout: object,
-                     ident: object) -> None:
+def _check_arguments(host: object, hop_limit: object, count: object,
+                     timeout: object, ident: object) -> None:
+    if not isinstance(host, str):
+        raise TypeError('the "host" argument must be str type but ' +
+                        type(host).__name__ + ' type was given')
     if not isinstance(hop_limit, int):
         raise TypeError('the "hop_limit" argument must be int type but ' +
                         type(hop_limit).__name__ + ' type was given')
@@ -411,7 +392,6 @@ def _check_arguments(hop_limit: object, count: object, timeout: object,
     try:
         is_valid = 0 <= float(timeout) < float('inf')
     except OverflowError:
-        # an int too large for the calculation with timestamps
         is_valid = False
     if not is_valid:
         raise ValueError('the "timeout" argument must be a finite number of 0 or more but ' +
@@ -437,14 +417,13 @@ class traceroute:
                      timeout: int | float, xmit_records: dict[bytes, float],
                      recv_records: dict[bytes, tuple[float, str, bool, str | None]],
                      xmit_done: threading.Event, stop: threading.Event) -> None:
-        # only the first response to each xmited probe counts and extends the
-        # timeout, so that other messages can neither end nor prolong receiving
+        # only the first response to each probe counts and extends the timeout
         last = time.monotonic()
+        # 0 would end the loop before the transmission is done
         wait = max(timeout, 0.001)
         drain_until = None
         while len(recv_records) < total and not stop.is_set():
             if xmit_done.is_set():
-                # the timeout starts after the last transmission
                 last = max(last, *xmit_records.values())
                 now = time.monotonic()
                 wait = last + timeout - now
@@ -462,7 +441,7 @@ class traceroute:
                     break
                 continue
             recv_timestamp = time.monotonic()
-            for addr, reached, unreachable, org_dst_ip, icmp_msg in responses:
+            for addr, unreachable, org_dst_ip, icmp_msg in responses:
                 if org_dst_ip != host_ip:
                     continue
                 if icmp_msg[4:6] != sk.ident:
@@ -470,8 +449,7 @@ class traceroute:
                 record = icmp_msg[6:8]
                 if record not in xmit_records or record in recv_records:
                     continue
-                if _pack_addr(sk.icmp.family, addr) == host_ip:
-                    reached = True
+                reached = _pack_addr(sk.icmp.family, addr) == host_ip
                 recv_records[record] = (recv_timestamp,
                                         addr,
                                         reached,
@@ -491,7 +469,6 @@ class traceroute:
                 msg = icmp.ECHO_REQUEST + csum + msg
                 # the receiver ignores the responses to unknown records
                 xmit_records[record] = time.monotonic()
-                # the port number must be 0 for raw ipv6 sockets on linux
                 xmit_records[record] = sk.send(msg, sockaddr)
 
     def probe(self,
@@ -502,11 +479,11 @@ class traceroute:
               ident: bytes | bytearray | None = None,
               family: int = socket.AF_UNSPEC,
               ) -> list[list[Response | None]]:
-        _check_arguments(hop_limit, count, timeout, ident)
+        _check_arguments(host, hop_limit, count, timeout, ident)
         family, sockaddr = resolve(host, family)
         icmp = _ICMPv6 if family == socket.AF_INET6 else _ICMPv4
         host_ip = _pack_addr(family, sockaddr[0])
-        xmit_records: dict[bytes, float] = {}  # the xmit timestamps in order of transmission
+        xmit_records: dict[bytes, float] = {}  # in order of transmission
         recv_records: dict[bytes, tuple[float, str, bool, str | None]] = {}
         xmit_done = threading.Event()
         stop = threading.Event()
@@ -522,8 +499,8 @@ class traceroute:
                                                  recv_records,
                                                  xmit_done,
                                                  stop))
-            recv_thread.start()
             try:
+                recv_thread.start()
                 self.__xmit_probe(sk,
                                   icmp,
                                   sockaddr,
@@ -536,7 +513,8 @@ class traceroute:
             finally:
                 # the thread is still running if an error occurred
                 stop.set()
-                recv_thread.join()
+                if recv_thread.is_alive():
+                    recv_thread.join()
         finally:
             sk.close()
         results: list[list[Response | None]] = [[] for _ in range(hop_limit)]
@@ -560,10 +538,9 @@ class traceroute:
 
 
 def _last_hop_to_print(results: list[list[Response | None]]) -> int:
-    """Returns the index of the last hop where something new was received.
+    """Returns the index of the last hop that shows something new.
 
-    The same router rejects all the probes with higher hop limits, too, so
-    only its first destination unreachable message is new.
+    A router that rejects a probe also rejects all the later ones.
     """
     last = -1
     rejecting_addrs: set[str] = set()
@@ -588,7 +565,7 @@ def _timeout_arg(value: str) -> float:
     return timeout
 
 
-def main() -> int:
+def _main() -> int:
     parser = argparse.ArgumentParser(prog='tsubame',
                                      description='Quick Traceroute')
     group = parser.add_mutually_exclusive_group()
@@ -607,8 +584,7 @@ def main() -> int:
     try:
         family, sockaddr = resolve(args.host, args.family)
         host = target = sockaddr[0]
-        if len(sockaddr) == 4 and sockaddr[3] and '%' not in host:
-            # link-local addresses need the scope id
+        if len(sockaddr) == 4 and sockaddr[3]:
             host += '%' + socket.if_indextoname(sockaddr[3])
             target += '%%%d' % sockaddr[3]
     except Exception as e:
@@ -652,6 +628,13 @@ def main() -> int:
             break
 
     return 0
+
+
+def main() -> int:
+    try:
+        return _main()
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == '__main__':
