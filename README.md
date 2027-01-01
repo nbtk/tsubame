@@ -49,7 +49,7 @@ The number of probe packets for each hop. It must be an integer from 1 to 4.
 
 ### timeout
 
-Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period after the last probe packet is sent. If the send buffer is full, sending waits for this period or 0.5 seconds in total, whichever is longer, and the probe packets that could not be sent are treated as unanswered.
+Seconds to wait for the next response. It must be a finite number of 0 or more. Waiting ends when all probe packets are answered, or when no new response arrives for this period after the last probe packet is sent. If the send buffer is full, sending waits up to this period or 0.5 seconds in total, whichever is longer, and the probe packets that still cannot be sent are treated as unanswered.
 
 ### ident
 
@@ -104,9 +104,9 @@ The item also has the `unreachable` attribute. It is `None`, or one of the follo
 | `!C` | Precedence cutoff in effect |
 | `!<code>` | Other ICMP codes in angle brackets, such as `!<3>` (IPv4) and `!<4>` (IPv6) for port unreachable |
 
-`is_target` is `True` if the target itself sent the message.
+`is_target` is `True` if the target itself sent the response.
 
-Its type is `tsubame.Response`, and `probe()` returns `list[list[Response | None]]`. The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON.
+The type of the item is `tsubame.Response`, and `probe()` returns `list[list[Response | None]]`. The item is compatible with a tuple of the three items above, so `unreachable` is not included in comparison, hashing, `repr()` or JSON.
 
 If no response was received, the item is:
 ```
