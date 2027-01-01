@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import pickle
+import select
 import signal
 import socket
 import struct
@@ -47,6 +48,7 @@ class FakeSocket:
         self.timeout = None
         self.hop_limit = None
         self.blocked_until = 0
+        self.ip_options = b''
         self.filter = None
         self.closed = False
 
@@ -54,14 +56,11 @@ class FakeSocket:
         self.timeout = None if blocking else 0
 
     def register(self, sk, events):
-        pass
+        assert events == select.POLLIN
 
     def poll(self, timeout):
         with self.cond:
             return self.cond.wait_for(lambda: self.queue, poll_seconds(timeout))
-
-    def settimeout(self, timeout):
-        self.timeout = timeout
 
     def getsockopt(self, level, option):
         return 1 << 20
@@ -115,27 +114,20 @@ class FakeSocket:
         assert self.v6 or sum(words) % 0xffff == 0, 'bad checksum'
         assert self.timeout == 0
         self.sockaddr = sockaddr
-        start = time.monotonic()
-        while time.monotonic() < self.blocked_until:
-            if self.timeout == 0:
-                raise BlockingIOError(errno.EAGAIN, 'full')
-            if (self.timeout is not None and
-                    time.monotonic() - start > self.timeout):
-                raise socket.timeout('timed out')
-            time.sleep(0.001)
+        if time.monotonic() < self.blocked_until:
+            raise BlockingIOError(errno.EAGAIN, 'full')
         self.on_send(self, msg)
 
     def recv(self, size):
-        return self.recvfrom(size)[0][:size]
+        return self.recvfrom(size)[0]
 
     def recvfrom(self, size):
         assert self.timeout == 0
         with self.cond:
-            if self.timeout == 0 and not self.queue:
+            if not self.queue:
                 raise BlockingIOError(errno.EAGAIN, 'non-blocking')
-            if not self.cond.wait_for(lambda: self.queue, self.timeout):
-                raise socket.timeout('timed out')
-            return self.queue.pop(0)
+            msg, sockaddr = self.queue.pop(0)
+            return msg[:size], sockaddr
 
     def ip_header(self, dst, proto=None):
         packed = socket.inet_pton(self.family, dst)
@@ -146,7 +138,8 @@ class FakeSocket:
 
     def receive(self, icmp_msg, addr):
         if not self.v6:
-            icmp_msg = self.ip_header(addr) + icmp_msg
+            icmp_msg = (bytes((0x45 + len(self.ip_options) // 4,)) +
+                        self.ip_header(addr)[1:] + self.ip_options + icmp_msg)
         if self.filter and not self.accepts(icmp_msg):
             return
         with self.cond:
@@ -219,6 +212,16 @@ class ProbeTest(unittest.TestCase):
                 self.assertEqual([[x and x[2] for x in hop] for hop in results],
                                  [[False, True]] * 3 + [[None, True]])
 
+    def test_ip_options(self):
+        def on_send(sk, probe):
+            sk.ip_options = bytes(4)
+            sk.reply(probe)
+
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform=platform):
+                self.assert_all_answered(self.probe(
+                    socket.AF_INET, on_send, platform=platform))
+
     def test_receive_buffer_is_expanded(self):
         options = {}
         setsockopt = FakeSocket.setsockopt
@@ -282,9 +285,6 @@ class ProbeTest(unittest.TestCase):
                 else:
                     sk.reply(probe)
                 self.assertEqual(len(sk.queue), 1)
-            end = time.monotonic() + 1
-            while sk.queue and time.monotonic() < end:
-                time.sleep(0.001)
 
         for family in TARGETS:
             with self.subTest(family=family):
@@ -432,7 +432,6 @@ class ProbeTest(unittest.TestCase):
         def on_send(sk, probe):
             if sk.hop_limit == 1:
                 sk.reply(probe[:7] + bytes((probe[7] + 4,)) + probe[8:])
-                time.sleep(0.3)
                 sk.reply(probe)
 
         for family in TARGETS:
@@ -448,7 +447,9 @@ class ProbeTest(unittest.TestCase):
 
         for family in TARGETS:
             with self.subTest(family=family):
-                self.assert_all_answered(self.probe(family, on_send))
+                results = self.probe(family, on_send)
+                self.assert_all_answered(results)
+                self.assertGreaterEqual(results[0][0][1], 0.05)
 
     def test_late_responses_to_previous_call_are_ignored(self):
         for family in TARGETS:
@@ -466,6 +467,10 @@ class ProbeTest(unittest.TestCase):
 
                     results = self.probe(family, on_send, ident=ident)
                     self.assertEqual(results, [[None]] * 4)
+
+    def test_one_hop(self):
+        self.assertEqual(len(self.probe(
+            socket.AF_INET, lambda sk, probe: sk.reply(probe), hop_limit=1)), 1)
 
     def test_serial_wraps_around(self):
         with mock.patch.object(tsubame.traceroute, '_traceroute__serial',
@@ -871,7 +876,7 @@ class FakePingSocket:
         self.closed = True
 
     def register(self, sk, events):
-        pass
+        assert events == select.POLLIN
 
     def poll(self, timeout):
         with self.cond:
@@ -921,9 +926,9 @@ class FakePingSocket:
         with self.cond:
             if not self.errors:
                 raise BlockingIOError(errno.EAGAIN, 'no error')
-            message = self.errors.pop(0)
+            msg, *others = self.errors.pop(0)
             self.pending = bool(self.errors)
-            return message
+            return msg[:size], *others
 
     def recvfrom(self, size):
         assert not self.blocking
@@ -931,7 +936,8 @@ class FakePingSocket:
             self.raise_pending()
             if not self.replies:
                 raise BlockingIOError(errno.EAGAIN, 'no message')
-            return self.replies.pop(0)
+            msg, sockaddr = self.replies.pop(0)
+            return msg[:size], sockaddr
 
 
 class UnprivilegedTest(unittest.TestCase):
@@ -1025,6 +1031,22 @@ class UnprivilegedTest(unittest.TestCase):
         fake = FakePingSocket(socket.AF_INET, lambda ttl: None,
                               [OSError(errno.EHOSTUNREACH, 'pending')] * 512)
         self.assert_all_answered(self.probe(socket.AF_INET, fake))
+
+    def test_errors_arrive_together(self):
+        for family in TARGETS:
+            with self.subTest(family=family):
+                fake = FakePingSocket(family, lambda ttl: ROUTERS[family])
+                held = []
+
+                def sendto(*args, send=fake.sendto):
+                    send(*args)
+                    held.append(fake.errors.pop())
+                    fake.pending = len(held) == 8
+                    if fake.pending:
+                        fake.errors += held
+
+                fake.sendto = sendto
+                self.assert_all_answered(self.probe(family, fake))
 
     def test_permanent_send_error(self):
         fake = FakePingSocket(socket.AF_INET, lambda ttl: None,
@@ -1205,10 +1227,11 @@ class MainTest(unittest.TestCase):
             self.main([[None]])
         # linux accepts the names only for link-local addresses
         self.assertEqual(self.probe.call_args[0][0], 'fe80::1%7')
-        self.assertIn('(fe80::1%eth7)', self.header)
+        self.assertEqual(
+            self.header, 'traceroute to 192.0.2.99 (fe80::1%eth7), 32 hops max')
 
     def test_timeout_option(self):
-        for args, timeout in (((), 1.0), (('-w', '2.5'), 2.5)):
+        for args, timeout in (((), 1.0), (('-w', '2.5'), 2.5), (('-w', '0'), 0)):
             self.main([[None]], *args)
             self.assertEqual(self.probe.call_args[0][3], timeout)
         for value in ('-1', 'nan', 'inf', 'x'):
@@ -1252,8 +1275,9 @@ class MainTest(unittest.TestCase):
                          [' 1  192.0.2.1  1.000 ms', ' 2  *', ' 3  *'])
 
     def test_errors(self):
-        for name, message in (('resolve', 'could not resolve'),
-                              ('traceroute', 'an error occurred')):
+        for name, message in (('resolve', 'could not resolve the target host: x'),
+                              ('traceroute', 'an error occurred while sending '
+                                             'probe packets: x')):
             out, err = io.StringIO(), io.StringIO()
             with self.subTest(name=name), \
                     mock.patch.object(module, name, side_effect=OSError('x')), \

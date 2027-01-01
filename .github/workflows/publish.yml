@@ -103,7 +103,7 @@ jobs:
 
   publish:
     if: github.event_name == 'release'
-    needs: [test, build]
+    needs: [test, build, types]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
