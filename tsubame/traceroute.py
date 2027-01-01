@@ -461,7 +461,6 @@ class traceroute:
                                     xmit_records, recv_records)
             if is_new:
                 last = time.monotonic()
-                late_reads = 0
             elif is_new is None and wait <= 0:
                 break
 
