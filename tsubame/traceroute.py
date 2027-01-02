@@ -407,24 +407,6 @@ class traceroute:
         return [responses[i:i + count] for i in range(0, len(responses), count)]
 
 
-def _last_hop_to_print(results: list[list[Response | None]]) -> int:
-    """Returns the index of the last hop that shows something new.
-
-    A router that rejects a probe also rejects all the later ones.
-    """
-    last = -1
-    rejecting_addrs: set[str] = set()
-    for index, seq_results in enumerate(results):
-        for result in seq_results:
-            if result is None:
-                continue
-            if result.unreachable is None or result[0] not in rejecting_addrs:
-                last = index
-            if result.unreachable is not None:
-                rejecting_addrs.add(result[0])
-    return last
-
-
 def _main() -> int:
     parser = argparse.ArgumentParser(prog='tsubame',
                                      description='Quick Traceroute')
@@ -460,7 +442,6 @@ def _main() -> int:
     except Exception as e:
         print('an error occurred while sending probe packets: %s' % e, file=sys.stderr)
         return 1
-    last_ttl = _last_hop_to_print(results)
     reached = False
     unreachable = False
     no_reply = '*'
@@ -484,7 +465,7 @@ def _main() -> int:
                     unreachable = True
             prev_addr = addr
         print('')
-        if reached or (unreachable and ttl >= last_ttl):
+        if reached or unreachable:
             break
 
     return 0

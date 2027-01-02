@@ -1093,17 +1093,6 @@ class MainTest(unittest.TestCase):
             self.main([[None]], '-w', 'x')
         self.assertEqual(raised.exception.code, 2)
 
-    def test_prints_all_rejecting_addresses(self):
-        router = module.Response('192.0.2.1', 0.001, False, '!H')
-        other = module.Response('192.0.2.2', 0.001, False, '!X')
-        target = module.Response(TARGETS[socket.AF_INET], 0.001, True, '!X')
-        for last in (other, target):
-            lines = self.main([[router, None], [router, None], [router, last],
-                               [router, last], [router, last]])
-            self.assertEqual([x[:2] for x in lines if x[:2].strip()],
-                             [' 1', ' 2', ' 3'])
-            self.assertIn(last[0], '\n'.join(lines))
-
     def test_output(self):
         def res(addr, ms):
             return module.Response(addr, ms / 1000, False)
@@ -1152,11 +1141,6 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.main([[router], [rejected], [rejected], [None]]),
                          [' 1  192.0.2.1  1.000 ms',
                           ' 2  192.0.2.2  1.000 ms !H'])
-        # another path goes further
-        self.assertEqual(self.main([[rejected], [None], [router], [rejected]]),
-                         [' 1  192.0.2.2  1.000 ms !H',
-                          ' 2  *',
-                          ' 3  192.0.2.1  1.000 ms'])
 
 
 if __name__ == '__main__':
