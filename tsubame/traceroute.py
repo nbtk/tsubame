@@ -9,7 +9,6 @@ import argparse
 import errno
 import itertools
 import select
-import struct
 import socket
 import os
 import sys
@@ -23,9 +22,7 @@ _Message: TypeAlias = tuple[str, str | None, bytes, bytes]
 
 def resolve(host: str, family: int = socket.AF_UNSPEC,
             ) -> tuple[socket.AddressFamily, _Sockaddr]:
-    """Returns the first usable address in the order of the operating system."""
-    if family not in (socket.AF_UNSPEC, socket.AF_INET, socket.AF_INET6):
-        raise ValueError('the "family" argument must be AF_UNSPEC, AF_INET or AF_INET6')
+    """Returns the first address in the order of the operating system."""
     info = socket.getaddrinfo(host, None, family, socket.SOCK_RAW)[0]
     return info[0], cast(_Sockaddr, info[4])
 
@@ -63,14 +60,8 @@ class _ICMPv4:
 
     @staticmethod
     def checksum(msg: bytes) -> bytes:
-        if len(msg) % 2:
-            msg += b'\x00'
-        csum = 0
-        for i in range(0, len(msg), 2):
-            csum += int.from_bytes(msg[i: i + 2], 'big')
-        while csum >> 16:
-            csum = (csum >> 16) + (csum & 0xffff)
-        return (~csum & 0xffff).to_bytes(2, 'big')
+        # the ones' complement of the ones' complement sum of 16-bit words
+        return (-(sum(msg[::2]) * 256 + sum(msg[1::2])) % 0xffff).to_bytes(2, 'big')
 
 
 class _ICMPv6:
@@ -164,8 +155,7 @@ class _Socket:
                 self.sk.sendto(msg, sockaddr)
                 return True
             except OSError as error:
-                if (isinstance(error, BlockingIOError) or
-                        error.errno == errno.ENOBUFS):
+                if error.errno in (errno.EAGAIN, errno.ENOBUFS):
                     return False
                 attempts += 1
                 if attempts >= self.SEND_ATTEMPTS:
@@ -220,25 +210,18 @@ class _LinuxPingSocket(_Socket):
     returns icmp error messages through the error queue.
     """
     MSG_ERRQUEUE = 0x2000
-    # struct sock_extended_err: errno, origin, type, code, pad, info, data
-    EXTENDED_ERR = struct.Struct('=IBBBBII')
-    ORIGINS = (2, 3)  # SO_EE_ORIGIN_ICMP, SO_EE_ORIGIN_ICMP6
     # each received error can make sendto() fail twice, when it is queued and
     # when the error before it is dequeued. 256 probes cannot reach this number.
     SEND_ATTEMPTS = 1024
 
     def __init__(self, icmp: _ICMP, ident: bytes | bytearray | None) -> None:
         super().__init__(icmp, socket.SOCK_DGRAM)
-        try:
-            self.sk.setsockopt(*icmp.recverr_opt, 1)
-            # otherwise sockets can share an identifier, and only one of them
-            # receives the responses
-            self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-            self.sk.bind(('', int.from_bytes(ident or b'', 'big')))
-            self.ident = self.sk.getsockname()[1].to_bytes(2, 'big')
-        except BaseException:
-            self.sk.close()
-            raise
+        self.sk.setsockopt(*icmp.recverr_opt, 1)
+        # otherwise sockets can share an identifier, and only one of them
+        # receives the responses
+        self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        self.sk.bind(('', int.from_bytes(ident or b'', 'big')))
+        self.ident = self.sk.getsockname()[1].to_bytes(2, 'big')
 
     def _read(self) -> list[_Message]:
         try:
@@ -248,22 +231,15 @@ class _LinuxPingSocket(_Socket):
 
     def __receive_error(self) -> list[_Message]:
         msg, ancdata, _, sockaddr = self.sk.recvmsg(4096, 512, self.MSG_ERRQUEUE)
-        for level, option, data in ancdata:
-            if (level, option) != self.icmp.recverr_opt:
-                continue
-            offender = data[self.EXTENDED_ERR.size:][self.icmp.sockaddr_addr]
-            if len(offender) != len(socket.inet_pton(self.icmp.family, sockaddr[0])):
-                continue
-            _, origin, icmp_type, code, _, _, _ = self.EXTENDED_ERR.unpack_from(data)
-            is_error, unreachable = _parse_error(self.icmp,
-                                                 bytes((icmp_type, code)))
-            if origin in self.ORIGINS and is_error:
-                # the message is the original echo request, and the address
-                # is its destination
-                return [(socket.inet_ntop(self.icmp.family, offender),
-                         unreachable, socket.inet_pton(self.icmp.family, sockaddr[0]),
-                         msg)]
-        return []
+        # struct sock_extended_err of 16 bytes and the address of the router
+        data = ancdata[0][2]
+        is_error, unreachable = _parse_error(self.icmp, data[5:7])
+        if not is_error:
+            return []
+        # the message is the original echo request, and the address is its
+        # destination
+        return [(socket.inet_ntop(self.icmp.family, data[16:][self.icmp.sockaddr_addr]),
+                 unreachable, socket.inet_pton(self.icmp.family, sockaddr[0]), msg)]
 
     def __receive_reply(self) -> list[_Message]:
         msg, sockaddr = self.sk.recvfrom(4096)
@@ -274,16 +250,12 @@ class _LinuxPingSocket(_Socket):
 
 
 def _open_socket(icmp: _ICMP, ident: bytes | bytearray | None) -> _Socket:
-    default_ident = (os.getpid() & 0xffff).to_bytes(2, 'big')
     try:
-        return _RawSocket(icmp, default_ident if ident is None else ident)
-    except PermissionError as error:
+        return _RawSocket(icmp, ident or (os.getpid() & 0xffff).to_bytes(2, 'big'))
+    except PermissionError:
         if not sys.platform.startswith('linux'):
             raise
-        try:
-            return _LinuxPingSocket(icmp, ident)
-        except PermissionError:
-            raise error
+        return _LinuxPingSocket(icmp, ident)
 
 
 def _check_arguments(hop_limit: object, count: object,
@@ -442,8 +414,7 @@ def _main() -> int:
     except Exception as e:
         print('an error occurred while sending probe packets: %s' % e, file=sys.stderr)
         return 1
-    reached = False
-    unreachable = False
+    finished = False
     no_reply = '*'
     for ttl, seq_results in enumerate(results):
         print('%2d ' % (ttl + 1), end='')
@@ -452,7 +423,7 @@ def _main() -> int:
             addr = no_reply
             if result is not None:
                 addr = result[0]
-                reached = reached or result[2]
+                finished = finished or result[2] or result.unreachable is not None
             if prev_addr is not None and addr != prev_addr:
                 print('\n   ', end='')
             if prev_addr != addr or addr == no_reply:
@@ -462,10 +433,9 @@ def _main() -> int:
                       end='')
                 if result.unreachable is not None:
                     print(' %s' % result.unreachable, end='')
-                    unreachable = True
             prev_addr = addr
         print('')
-        if reached or unreachable:
+        if finished:
             break
 
     return 0
