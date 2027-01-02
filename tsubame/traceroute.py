@@ -3,7 +3,7 @@
 __author__ = "NBTK"
 __copyright__ = "Copyright 2022, NBTK"
 __license__ = "BSD-3-Clause"
-__version__ = "1.0.0rc2"
+__version__ = "1.0.0"
 
 import argparse
 import errno

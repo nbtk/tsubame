@@ -1,10 +1,14 @@
 # Changelog
 
-## 1.0.0rc2
+## 1.0.0
 
 ### Added
 
 - Type hints. `Response`, the type of each result, can be imported from `tsubame`.
+
+### Changed
+
+- The command stops at the first hop with a destination unreachable message.
 
 ### Fixed
 
