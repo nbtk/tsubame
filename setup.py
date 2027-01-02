@@ -19,7 +19,7 @@ setuptools.setup(
     author='nbtk',
     license_expression='BSD-3-Clause',
     classifiers=[
-        'Development Status :: 4 - Beta',
+        'Development Status :: 5 - Production/Stable',
         'Programming Language :: Python :: 3',
         'Typing :: Typed',
     ],
